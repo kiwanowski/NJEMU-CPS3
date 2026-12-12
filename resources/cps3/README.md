@@ -1,0 +1,56 @@
+# NJEMU CPS3
+
+Capcom CPS-3 arcade emulator for the PSP (experimental).
+
+The CPS-3 core is ported from FinalBurn Neo; the SH-2 CPU uses PicoDrive's
+interpreter and dynamic recompiler.
+
+## Folder contents
+
+```
+CPS3/
+├── EBOOT.PBP               # Emulator
+├── roms/                   # Put your ROM zips here (e.g. sfiii3.zip)
+├── cache/                  # Graphics flash copies (<set>.c3f), written on first launch,
+│                           # and the code each game ran (<set>.drc; <set>.seed.drc ships)
+├── nvram/                  # EEPROM saves
+├── config/                 # Settings
+├── game_metadata.cps3      # Game titles for the file browser
+├── gamelist_cps3.txt       # Supported sets
+└── game_name.ini           # Game to start in builds without menus
+```
+
+## CPU clock
+
+NJEMU CPS3 does not change the CPU clock. Set the game clock to 333 MHz in
+your custom firmware's VSH menu; at the default 222 MHz the games run well
+below full speed.
+
+## ROMs
+
+Use FinalBurn Neo or MAME ROM sets. Clone sets also look in their parent
+zip (for example `sfiii3n.zip` falls back to `sfiii3.zip`). Files are
+matched by CRC, so merged sets whose SIMM images live in sub-folders work.
+
+The first launch of a game writes `cache/<set>.c3f` (36-64 MB) because the
+PSP cannot hold the whole graphics flash; this takes a while. Later launches
+reuse it.
+
+## Controls
+
+| Pad      | CPS-3            |
+|----------|------------------|
+| Square   | Light Punch      |
+| Triangle | Medium Punch     |
+| R        | Heavy Punch      |
+| Cross    | Light Kick       |
+| Circle   | Medium Kick      |
+| L        | Heavy Kick       |
+| Select   | Coin             |
+| Start    | Start            |
+| L+R+Start | Service switch (test menu) |
+
+L + R + Select returns to the browser; Start + Select opens the emulator
+menu. Under Controls, the Service Switch can be set to one button or to a
+combination (L + R + Start, L + Start, R + Start, Select + Up,
+Select + Down).

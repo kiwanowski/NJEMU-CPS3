@@ -1,0 +1,65 @@
+# Canonical NJEMU game metadata for the CPS3 core (sets from FBNeo d_cps3.cpp).
+name	title_en	title_ja	title_zh_hans	title_zh_hant	display_flags	core_flags	aux_name	data0	data1	data2
+sfiii	Street Fighter III: New Generation (Europe 970204)
+sfiiiu	Street Fighter III: New Generation (USA 970204)						sfiii
+sfiiia	Street Fighter III: New Generation (Asia 970204)						sfiii
+sfiiij	Street Fighter III: New Generation (Japan 970204)						sfiii
+sfiiih	Street Fighter III: New Generation (Hispanic 970204)						sfiii
+sfiiin	Street Fighter III: New Generation (Asia 970204, NO CD, BIOS set 1)						sfiii
+sfiiina	Street Fighter III: New Generation (Asia 970204, NO CD, BIOS set 2)						sfiii
+sfiii2	Street Fighter III 2nd Impact: Giant Attack (USA 970930)
+sfiii2j	Street Fighter III 2nd Impact: Giant Attack (Japan 970930)						sfiii2
+sfiii2h	Street Fighter III 2nd Impact: Giant Attack (Hispanic 970930)						sfiii2
+sfiii2a	Street Fighter III 2nd Impact: Giant Attack (Asia 970930)						sfiii2
+sfiii2n	Street Fighter III 2nd Impact: Giant Attack (Asia 970930, NO CD)						sfiii2
+sfiii3	Street Fighter III 3rd Strike: Fight for the Future (Europe 990608)
+sfiii3u	Street Fighter III 3rd Strike: Fight for the Future (USA 990608)						sfiii3
+sfiii3j	Street Fighter III 3rd Strike: Fight for the Future (Japan 990608)						sfiii3
+sfiii3n	Street Fighter III 3rd Strike: Fight for the Future (Japan 990608, NO CD)						sfiii3
+sfiii3na	Street Fighter III 3rd Strike: Fight for the Future (Asia 990608, NO CD)						sfiii3
+sfiii3r1	Street Fighter III 3rd Strike: Fight for the Future (Europe 990512)						sfiii3
+sfiii3ur1	Street Fighter III 3rd Strike: Fight for the Future (USA 990512)						sfiii3
+sfiii3jr1	Street Fighter III 3rd Strike: Fight for the Future (Japan 990512)						sfiii3
+sfiii3nr1	Street Fighter III 3rd Strike: Fight for the Future (Japan 990512, NO CD)						sfiii3
+sfiii3nar1	Street Fighter III 3rd Strike: Fight for the Future (Asia 990512, NO CD)						sfiii3
+jojo	JoJo's Venture (Europe 990128)
+jojou	JoJo's Venture (USA 990128)						jojo
+jojoa	JoJo's Venture (Asia 990128)						jojo
+jojoj	JoJo no Kimyou na Bouken (Japan 990128)						jojo
+jojon	JoJo's Venture (Asia 990128, NO CD)						jojo
+jojor1	JoJo's Venture (Europe 990108)						jojo
+jojour1	JoJo's Venture (USA 990108)						jojo
+jojoar1	JoJo's Venture (Asia 990108)						jojo
+jojojr1	JoJo no Kimyou na Bouken (Japan 990108)						jojo
+jojonr1	JoJo's Venture (Asia 990108, NO CD)						jojo
+jojor2	JoJo's Venture (Europe 981202)						jojo
+jojour2	JoJo's Venture (USA 981202)						jojo
+jojoar2	JoJo's Venture (Asia 981202)						jojo
+jojojr2	JoJo no Kimyou na Bouken (Japan 981202)						jojo
+jojonr2	JoJo's Venture (Asia 981202, NO CD)						jojo
+jojoba	JoJo's Bizarre Adventure (Europe 991015, NO CD)
+jojoban	JoJo no Kimyou na Bouken: Mirai e no Isan (Japan 991015, NO CD)						jojoba
+jojobar1	JoJo's Bizarre Adventure (Europe 990927)						jojoba
+jojobajr1	JoJo no Kimyou na Bouken: Mirai e no Isan (Japan 990927)						jojoba
+jojobanr1	JoJo no Kimyou na Bouken: Mirai e no Isan (Japan 990927, NO CD)						jojoba
+jojobaner1	JoJo's Bizarre Adventure (Europe 990927, NO CD)						jojoba
+jojobar2	JoJo's Bizarre Adventure (Europe 990913)						jojoba
+jojobajr2	JoJo no Kimyou na Bouken: Mirai e no Isan (Japan 990913)						jojoba
+jojobanr2	JoJo no Kimyou na Bouken: Mirai e no Isan (Japan 990913, NO CD)						jojoba
+jojobaner2	JoJo's Bizarre Adventure (Europe 990913, NO CD)						jojoba
+redearth	Red Earth (Europe 961121)
+warzard	Warzard (Japan 961121)						redearth
+redearthn	Red Earth (Asia 961121, NO CD)						redearth
+redearthr1	Red Earth (Europe 961023)						redearth
+warzardr1	Warzard (Japan 961023)						redearth
+redearthnr1	Red Earth (Asia 961023, NO CD)						redearth
+sfiiibh	Street Fighter III: New Generation (Boss Hack)				hack		sfiii
+sfiii2bh	Street Fighter III 2nd Impact: Giant Attack (Boss Hack)				hack		sfiii2
+sfiii3bh	Street Fighter III 3rd Strike: Fight for the Future (Boss Hack)				hack		sfiii3
+sfiii4n	Street Fighter III 3rd Strike: Fight for the Future (4rd Arrange Edition 2013)				hack		sfiii3
+sfiii3th	Street Fighter III 3rd Strike: Fight for the Future | re:THIRD update				hack		sfiii3
+sfiii3tag	Street Fighter III 3rd Strike: Fight for the Future (Hack, Tag v4.3)				hack		sfiii3
+sfiii3tag6p	Street Fighter III 3rd Strike: Fight for the Future (Hack, Tag 6 Players, v4.3)				hack		sfiii3
+sfiii3ws	Street Fighter III 3rd Strike: Fight for the Future (Widescreen 20220908)				hack		sfiii3
+sfiii4fs	Street Fighter III 3rd Strike: Fight for the Future (4rd Strike 2011-07-17)				hack		sfiii3
+jojobanrb	JoJo's Bizarre Adventure (Rainbow Edition v1.0.1 2021)				hack		jojoba
