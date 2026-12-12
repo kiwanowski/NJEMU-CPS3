@@ -14,6 +14,16 @@ The CPS1, CPS2, Neo Geo and Neo Geo CD cores, the PS2, PS Vita and desktop
 back ends, the ROM converter and the website of upstream NJEMU are not part
 of this fork.
 
+### Requirements
+
+- A PSP with 64 MB of memory: PSP-2000, PSP-3000, PSP Go or PSP Street
+  (E1000). The PSP-1000's 32 MB is not enough.
+- Custom firmware: ARK (tested) or PRO. Through their kernel bridge
+  (kubridge) NJEMU CPS3 takes the Media Engine, the PSP's second CPU,
+  from the firmware while a game runs and gives it back afterwards; it
+  draws about half of each frame and shares the largest graphics
+  transfers.
+
 ## Building
 
 PSP (needs [pspdev](https://github.com/pspdev/pspdev), which provides the
