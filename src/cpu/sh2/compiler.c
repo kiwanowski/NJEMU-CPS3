@@ -946,6 +946,11 @@ static struct block_link *dr_prepare_ext_branch(struct block_entry *owner, u32 p
 #endif
 }
 
+// NJEMU: active translated blocks residing in work RAM (tcache 0). While 0,
+// sh2->p_drcblk_ram stays NULL so work-RAM writes skip the 256 KB drcblk_ram
+// SMC lookup (eliminating D-cache thrashing on PSP's 16 KB D-cache).
+static int drc_ram_blocks;
+
 static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u32 nolit)
 {
   u8 *drc_ram_blk = NULL, *lit_ram_blk = NULL;
@@ -965,6 +970,13 @@ static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u3
       drc_ram_blk = Pico32xMem->drcblk_ram;
       lit_ram_blk = Pico32xMem->drclit_ram;
       shift = SH2_DRCBLK_RAM_SHIFT;
+      if (SH2_HOST_IS_RAM(block->addr)) {
+        drc_ram_blocks += mark;
+        if (drc_ram_blocks < 0)
+          drc_ram_blocks = 0;
+        sh2s[0].p_drcblk_ram = sh2s[1].p_drcblk_ram =
+          drc_ram_blocks ? Pico32xMem->drcblk_ram : NULL;
+      }
     }
     mask = RAM_SIZE(tcache_id) - 1;
 
@@ -1314,6 +1326,8 @@ static void dr_flush_tcache(int tcid)
   memset(hash_tables[tcid], 0, sizeof(*hash_tables[0]) * HASH_TABLE_SIZE(tcid));
 
   if (tcid == 0) { // ROM, RAM
+    drc_ram_blocks = 0;
+    sh2s[0].p_drcblk_ram = sh2s[1].p_drcblk_ram = NULL;
     memset(Pico32xMem->drcblk_ram, 0, sizeof(Pico32xMem->drcblk_ram));
     memset(Pico32xMem->drclit_ram, 0, sizeof(Pico32xMem->drclit_ram));
     memset(sh2s[0].branch_cache, -1, sizeof(sh2s[0].branch_cache));
@@ -2712,7 +2726,10 @@ static int emit_get_rom_data(SH2 *sh2, sh2_reg_e r, s32 offs, int size, u32 *val
   if (gconst_get(r, &a)) {
     a += offs;
     // check if rom is memory mapped (not bank switched), and address is in rom
-    if (p32x_sh2_mem_is_rom(a, sh2) && p32x_sh2_get_mem_ptr(a, &mask, sh2) == sh2->p_rom) {
+    // NJEMU: also allow split code/data ROMs (sfiii2) since p32x_sh2_read*
+    // returns the stored data view.
+    if (p32x_sh2_mem_is_rom(a, sh2) &&
+        (sh2_host_split_code_data || p32x_sh2_get_mem_ptr(a, &mask, sh2) == sh2->p_rom)) {
       switch (size & MF_SIZEMASK) {
       case 0:   *val = (s8)p32x_sh2_read8(a, sh2s);   break;  // 8
       case 1:   *val = (s16)p32x_sh2_read16(a, sh2s); break;  // 16
@@ -2811,11 +2828,10 @@ static void emit_ram_check(int t, int a, int size)
 #endif
 }
 
-// t = a & (SH2_HOST_RAM_SIZE - 1)
-static void emit_ram_offset(int t, int a)
+// t = a & (SH2_HOST_RAM_SIZE - 1): 1 Allegrex EXT / 1 ARM64 UBFX
+static void emit_ram_offset(int dst, int src)
 {
-  emith_lsl(t, a, 13);
-  emith_lsr(t, t, 13);
+  emith_clear_msb(dst, src, 13);
 }
 #endif
 
@@ -2840,10 +2856,10 @@ static int emit_memhandler_read(int size)
     emit_ram_check(t, arg0, size);
     emith_tst_r_r(t, t);
     EMITH_JMP3_START(DCOND_NE);
+      emith_ctx_read_ptr(t2, offsetof(SH2, p_sdram));
       emit_ram_offset(t, arg0);
       if ((size & MF_SIZEMASK) == 0)
         emit_le_ptr8(t);
-      emith_ctx_read_ptr(t2, offsetof(SH2, p_sdram));
       emith_add_r_r_ptr(t2, t);
       switch (size & MF_SIZEMASK) {
       case 0: emith_read8s_r_r_offs(RET_REG, t2, 0); break;
@@ -4328,8 +4344,14 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
       case 0x0d: // XTRCT  Rm,Rn        0010nnnnmmmm1101
         tmp2 = rcache_get_reg(GET_Rm(), RC_GR_READ, NULL);
         tmp  = rcache_get_reg(GET_Rn(), RC_GR_RMW, &tmp3);
-        emith_lsr(tmp, tmp3, 16);
-        emith_or_r_r_lsl(tmp, tmp2, 16);
+        if (GET_Rm() == GET_Rn()) {
+          // both halves come from the same register, which is just a rotate
+          // (PicoDrive ebf6c9e4)
+          emith_ror(tmp, tmp3, 16);
+        } else {
+          emith_lsr(tmp, tmp3, 16);
+          emith_or_r_r_lsl(tmp, tmp2, 16);
+        }
         goto end_op;
       case 0x0e: // MULU.W Rm,Rn        0010nnnnmmmm1110
       case 0x0f: // MULS.W Rm,Rn        0010nnnnmmmm1111
@@ -4763,6 +4785,8 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
           FLUSH_CYCLES(sr);
           rcache_get_reg_arg(0, GET_Rn(), NULL);
           tmp = emit_memhandler_read(0);
+          // the read dropped SR if it isn't statically mapped (PicoDrive ebf6c9e4)
+          sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
           emith_clr_t_cond(sr);
           emith_cmp_r_imm(tmp, 0);
           emith_set_t_cond(sr, DCOND_EQ);
@@ -5412,18 +5436,39 @@ int sh2_drc_pretranslate(SH2 *sh2, u32 pc)
   return ret != NULL;
 }
 
-// NJEMU: start of sh2_drc_read*: load from work RAM and return. Clobbers a1
-// and a2, which the map lookup that follows reloads.
+// NJEMU: start of sh2_drc_read*: load from work RAM (p_sdram) or Sprite RAM
+// (0x04000000, 512 KB, p_dram) and return. Clobbers a1 and a2, which the map
+// lookup that follows reloads.
 static void emit_ram_read_fastpath(int size, int arg0, int arg1, int arg2)
 {
 #if SH2_HOST_RAM_FASTPATH
   emit_ram_check(arg1, arg0, size);
   emith_tst_r_r(arg1, arg1);
   EMITH_JMP_START(DCOND_NE);
+    emith_ctx_read_ptr(arg2, offsetof(SH2, p_sdram));
     emit_ram_offset(arg1, arg0);
     if (size == 0)
       emit_le_ptr8(arg1);
-    emith_ctx_read_ptr(arg2, offsetof(SH2, p_sdram));
+    emith_add_r_r_ptr(arg2, arg1);
+    switch (size) {
+    case 0: emith_read8s_r_r_offs(RET_REG, arg2, 0); break;
+    case 1: emith_read16s_r_r_offs(RET_REG, arg2, 0); break;
+    case 2: emith_read_r_r_offs(RET_REG, arg2, 0); emit_le_swap(RET_REG); break;
+    }
+    emith_ret();
+  EMITH_JMP_END(DCOND_NE);
+  // Sprite RAM (0x04000000..0x0407ffff + mirrors): shares emit_ram_check result
+#if defined(__mips__)
+  emith_eor_r_imm(arg1, 0xc0);
+#else
+  emith_eor_r_imm(arg1, 0x06000000);
+#endif
+  emith_tst_r_r(arg1, arg1);
+  EMITH_JMP_START(DCOND_NE);
+    emith_ctx_read_ptr(arg2, offsetof(SH2, p_dram));
+    emit_ram_offset(arg1, arg0);
+    if (size == 0)
+      emit_le_ptr8(arg1);
     emith_add_r_r_ptr(arg2, arg1);
     switch (size) {
     case 0: emith_read8s_r_r_offs(RET_REG, arg2, 0); break;
@@ -5435,8 +5480,9 @@ static void emit_ram_read_fastpath(int size, int arg0, int arg1, int arg2)
 #endif
 }
 
-// NJEMU: start of sh2_drc_write*: store to work RAM and return, unless the
-// write may hit translated code (then the handler stores and invalidates).
+// NJEMU: start of sh2_drc_write*: store to work RAM (p_sdram) or Sprite RAM
+// (0x04000000, 512 KB, p_dram) and return. When p_drcblk_ram is NULL (no code
+// compiled from work RAM), skips the 256 KB drcblk_ram lookup completely.
 // Uses only a2/a3 (and the emitter's scratch register); a0/a1 are kept for
 // the handler call that follows.
 static void emit_ram_write_fastpath(int size, int arg0, int arg1, int arg2, int arg3)
@@ -5444,11 +5490,26 @@ static void emit_ram_write_fastpath(int size, int arg0, int arg1, int arg2, int 
 #if SH2_HOST_RAM_FASTPATH
   emit_ram_check(arg2, arg0, size);
   emith_tst_r_r(arg2, arg2);
-  EMITH_JMP_START(DCOND_NE);
-    // SMC flags of the written half words (drcblk_ram, 1 byte per 2 bytes)
+  EMITH_JMP3_START(DCOND_NE);
+    emith_ctx_read_ptr(arg3, offsetof(SH2, p_drcblk_ram));
+    emith_tst_r_r_ptr(arg3, arg3);
+    EMITH_JMP_START(DCOND_NE);
+      // Fast path: no translated code in work RAM
+      emith_ctx_read_ptr(arg3, offsetof(SH2, p_sdram));
+      emit_ram_offset(arg2, arg0);
+      if (size == 0)
+        emit_le_ptr8(arg2);
+      emith_add_r_r_ptr(arg3, arg2);
+      switch (size) {
+      case 0: emith_write8_r_r_offs(arg1, arg3, 0); break;
+      case 1: emith_write16_r_r_offs(arg1, arg3, 0); break;
+      case 2: emit_le_swap(arg1); emith_write_r_r_offs(arg1, arg3, 0); break;
+      }
+      emith_ret();
+    EMITH_JMP_END(DCOND_NE);
+    // Rare path: translated blocks exist in work RAM; check drcblk_ram
     emit_ram_offset(arg2, arg0);
     emith_lsr(arg2, arg2, SH2_DRCBLK_RAM_SHIFT);
-    emith_ctx_read_ptr(arg3, offsetof(SH2, p_drcblk_ram));
     if (size == 2) {
       emith_read16_r_r_r(arg2, arg3, arg2);
 #if defined(__mips__)
@@ -5461,10 +5522,10 @@ static void emit_ram_write_fastpath(int size, int arg0, int arg1, int arg2, int 
       emith_tst_r_imm(arg2, 0x7f);
     }
     EMITH_JMP_START(DCOND_NE);
+      emith_ctx_read_ptr(arg3, offsetof(SH2, p_sdram));
       emit_ram_offset(arg2, arg0);
       if (size == 0)
         emit_le_ptr8(arg2);
-      emith_ctx_read_ptr(arg3, offsetof(SH2, p_sdram));
       emith_add_r_r_ptr(arg3, arg2);
       switch (size) {
       case 0: emith_write8_r_r_offs(arg1, arg3, 0); break;
@@ -5473,7 +5534,28 @@ static void emit_ram_write_fastpath(int size, int arg0, int arg1, int arg2, int 
       }
       emith_ret();
     EMITH_JMP_END(DCOND_NE);
-  EMITH_JMP_END(DCOND_NE);
+  EMITH_JMP3_MID(DCOND_NE);
+    // Not work RAM: check Sprite RAM (0x04000000..0x0407ffff + mirrors)
+#if defined(__mips__)
+    emith_eor_r_imm(arg2, 0xc0);
+#else
+    emith_eor_r_imm(arg2, 0x06000000);
+#endif
+    emith_tst_r_r(arg2, arg2);
+    EMITH_JMP_START(DCOND_NE);
+      emith_ctx_read_ptr(arg3, offsetof(SH2, p_dram));
+      emit_ram_offset(arg2, arg0);
+      if (size == 0)
+        emit_le_ptr8(arg2);
+      emith_add_r_r_ptr(arg3, arg2);
+      switch (size) {
+      case 0: emith_write8_r_r_offs(arg1, arg3, 0); break;
+      case 1: emith_write16_r_r_offs(arg1, arg3, 0); break;
+      case 2: emit_le_swap(arg1); emith_write_r_r_offs(arg1, arg3, 0); break;
+      }
+      emith_ret();
+    EMITH_JMP_END(DCOND_NE);
+  EMITH_JMP3_END();
 #endif
 }
 
@@ -6176,7 +6258,7 @@ void sh2_drc_mem_setup(SH2 *sh2)
 {
   // fill the DRC-only convenience pointers
   sh2->p_drcblk_da = Pico32xMem->drcblk_da[!!sh2->is_slave];
-  sh2->p_drcblk_ram = Pico32xMem->drcblk_ram;
+  sh2->p_drcblk_ram = drc_ram_blocks ? Pico32xMem->drcblk_ram : NULL;
 }
 
 int sh2_drc_init(SH2 *sh2)

@@ -24,7 +24,7 @@
 #define SYSTEM_NAME				"CPS3"
 #define FPS						59.59949
 #define TICKS_PER_FRAME			16778.66
-#define GULIST_SIZE				300*1024	// 300KB
+#define GULIST_SIZE				300*1024		// 300KB (UI box shadows emit large GU lists)
 
 /* "x.y.z (<git sha>[, uncommitted changes], built <date> <time>)", generated
    by cmake/NJEMUBuildId.cmake */

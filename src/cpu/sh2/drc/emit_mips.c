@@ -14,11 +14,13 @@
 // for PIC code, on function calls r25(t9) must contain the called address
 #define RET_REG		2 // v0
 #define PARAM_REGS	{ 4, 5, 6, 7 } // a0-a3
-#define	PRESERVED_REGS	{ 16, 17, 18, 19, 20, 21, 22, 23 } // s0-s7
+#define	PRESERVED_REGS	{ 16, 17, 18, 19, 20, 21, 22, 23, 30 } // s0-s7, fp
 #define	TEMPORARY_REGS	{ 2, 3, 8, 9, 10, 11, 12, 13, 14 } // v0-v1,t0-t6
 
 #define CONTEXT_REG	23 // s7
-#define STATIC_SH2_REGS	{ SHR_SR,22 , SHR_R(0),21 , SHR_R(1),20 }
+// NJEMU: fp ($30) is already saved/restored by emith_sh2_drc_entry/exit;
+// profiling CPS-3 games shows R15 (SP) and R3 are ~2.8x hotter than R1.
+#define STATIC_SH2_REGS	{ SHR_SR,22 , SHR_R(0),21 , SHR_SP,30 , SHR_R(3),20 }
 
 // NB: the ubiquitous JZ74[46]0 uses MIPS32 Release 1, a slight MIPS II superset
 #ifndef __mips_isa_rev
@@ -1157,13 +1159,13 @@ static void emith_log_imm(int op, int rd, int rs, u32 imm)
 
 // signed/unsigned extend
 #define emith_clear_msb(d, s, count) /* bits to clear */ do { \
-	u32 t; \
+	u32 _t; \
 	if (__mips_isa_rev >= 2) \
 		EMIT(MIPS_EXT_IMM(d, s, 0, 32-(count))); \
 	else if ((count) >= 16) { \
-		t = (count) - 16; \
-		t = 0xffff >> t; \
-		emith_and_r_r_imm(d, s, t); \
+		_t = (count) - 16; \
+		_t = 0xffff >> _t; \
+		emith_and_r_r_imm(d, s, _t); \
 	} else { \
 		emith_lsl(d, s, count); \
 		emith_lsr(d, d, count); \
@@ -1725,6 +1727,8 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
  */
 #define emith_sh2_div1_step(rn, rm, sr) do {      \
 	int t_ = rcache_get_tmp();                \
+	/* Rm is the shifted Rn below when aliased (PicoDrive ebf6c9e4) */ \
+	int rm_ = (rn == rm) ? t_ : rm;           \
 	emith_and_r_r_imm(AT, sr, T);             \
 	emith_lsr(FC, rn, 31); /*Rn = (Rn<<1)+T*/ \
 	emith_lsl(t_, rn, 1);                     \
@@ -1733,10 +1737,10 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
 	emith_eor_r_r(sr, FC);                    \
 	emith_tst_r_imm(sr, Q);  /* if (Q ^ M) */ \
 	EMITH_JMP3_START(DCOND_EQ);               \
-	emith_add_r_r_r(rn, t_, rm);              \
+	emith_add_r_r_r(rn, t_, rm_);             \
 	EMIT(MIPS_SLTU_REG(FC, rn, t_));          \
 	EMITH_JMP3_MID(DCOND_EQ);                 \
-	emith_sub_r_r_r(rn, t_, rm);              \
+	emith_sub_r_r_r(rn, t_, rm_);             \
 	EMIT(MIPS_SLTU_REG(FC, t_, rn));          \
 	EMITH_JMP3_END();                         \
 	emith_eor_r_r(sr, FC); /* T ^= carry */   \

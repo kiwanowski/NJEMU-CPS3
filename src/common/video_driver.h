@@ -245,6 +245,13 @@ typedef struct video_driver
 	 * waits for it. NULL: VSync mode Triple presents with flipScreen(). */
 	void (*flipScreenQueued)(void *data);
 
+	/* Optional: present a direct-colour texture layer straight to the draw
+	 * framebuffer, skipping the intermediate work surface. Clears margins
+	 * only when dst_rect does not cover the full output. NULL: fall back to
+	 * startWorkFrame + blitSpriteVertices + transferWorkFrame. */
+	void (*presentDirectTexture)(void *data, uint8_t textureIndex,
+		const RECT *src_rect, const RECT *dst_rect);
+
 } video_driver_t;
 
 typedef struct video_backend_choice

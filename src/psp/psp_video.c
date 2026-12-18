@@ -210,6 +210,9 @@ static void *psp_init(layer_texture_info_t *layer_textures,
 
 	sceGuInit();
 	sceGuDisplay(GU_FALSE);
+	/* Flush and drop any cached lines of gulist once: sceGuStart/sceGuGetMemory
+	 * write through its uncached mirror, so per-frame writebacks are unnecessary. */
+	sceKernelDcacheWritebackInvalidateRange(gulist, GULIST_SIZE);
 
 	sceGuStart(GU_DIRECT, gulist);
 	sceGuDrawBuffer(pixel_format, (void *)psp->draw_frame, BUF_WIDTH);
@@ -380,7 +383,6 @@ static void psp_beginFrame(void *data)
 	psp->frame_active = 1;
 	psp->prepared_vertices_start = 0;
 	psp->prepared_vertices_end = 0;
-	sceKernelDcacheWritebackRange(gulist, GULIST_SIZE);
 	sceGuStart(GU_DIRECT, gulist);
 	sceGuDrawBufferList(pixel_format, (void *)psp->draw_frame, BUF_WIDTH);
 	sceGuScissor(0, 0, SCR_WIDTH, SCR_HEIGHT);
@@ -419,7 +421,6 @@ void psp_video_sync_ui_scratch(void *data)
 	 * then immediately continue the same logical frame with a fresh GU list. */
 	sceGuFinish();
 	sceGuSync(0, GU_SYNC_FINISH);
-	sceKernelDcacheWritebackRange(gulist, GULIST_SIZE);
 	sceGuStart(GU_DIRECT, gulist);
 	sceGuDrawBufferList(pixel_format, (void *)psp->draw_frame, BUF_WIDTH);
 	sceGuScissor(0, 0, SCR_WIDTH, SCR_HEIGHT);
@@ -487,7 +488,6 @@ static int psp_readEdramRegion(psp_video_t *psp, void *src, int srcPitch,
 		return 0;
 
 	sceKernelDcacheWritebackInvalidateRange(transfer, transferSize);
-	sceKernelDcacheWritebackRange(gulist, GULIST_SIZE);
 	sceGuStart(GU_DIRECT, gulist);
 	sceGuCopyImage(pixel_format, x, y, width, height, srcPitch, src,
 		0, 0, BUF_WIDTH, transfer);
@@ -1309,7 +1309,6 @@ static void psp_blitSpriteVertices(void *data, uint8_t textureIndex,
 		if (!captured)
 			return;
 		memcpy(captured, vertices, size);
-		sceKernelDcacheWritebackRange(captured, size);
 		draw_vertices = captured;
 	}
 	psp_bindSpriteTexture(psp, textureIndex, clut);
@@ -1660,6 +1659,124 @@ static void psp_setUIScissor(void *data, int x, int y, int w, int h)
 	(void)h;
 }
 
+static void psp_presentDirectTexture(void *data, uint8_t textureIndex,
+	const RECT *src_in, const RECT *dst_in)
+{
+	psp_video_t *psp = (psp_video_t *)data;
+	texture_layer_t *layer;
+	RECT src, dst;
+	int j, sw, dw, sh, dh, slices, prev_x;
+	video_sprite_vertex_t *vertices, *v;
+
+	if (!psp || textureIndex >= psp->tex_layers_count || !src_in || !dst_in)
+		return;
+	layer = &psp->tex_layers[textureIndex];
+	if (!layer->buffer || layer->bytes_per_pixel != 2)
+		return;
+
+	src = *src_in;
+	dst = *dst_in;
+	sw = src.right - src.left;
+	dw = dst.right - dst.left;
+	sh = src.bottom - src.top;
+	dh = dst.bottom - dst.top;
+	if (sw <= 0 || dw <= 0 || sh <= 0 || dh <= 0)
+		return;
+
+	if (dst.left < 0) {
+		src.left += (-dst.left) * sw / dw;
+		dst.left = 0;
+	}
+	if (dst.top < 0) {
+		src.top += (-dst.top) * sh / dh;
+		dst.top = 0;
+	}
+	if (dst.right > SCR_WIDTH) {
+		src.right -= (dst.right - SCR_WIDTH) * sw / dw;
+		dst.right = SCR_WIDTH;
+	}
+	if (dst.bottom > SCR_HEIGHT) {
+		src.bottom -= (dst.bottom - SCR_HEIGHT) * sh / dh;
+		dst.bottom = SCR_HEIGHT;
+	}
+	sw = src.right - src.left;
+	dw = dst.right - dst.left;
+	sh = src.bottom - src.top;
+	dh = dst.bottom - dst.top;
+	if (sw <= 0 || dw <= 0 || sh <= 0 || dh <= 0)
+		return;
+
+	sceGuDrawBufferList(pixel_format, (void *)psp->draw_frame, BUF_WIDTH);
+	/* Emit the EDRAM clear before sceGuCopyImage so its stall-addr update
+	 * does not kick off the main-RAM texture DMA while the CPU is still
+	 * writing vertices into the uncached display list. */
+	if (dst.left > 0 || dst.top > 0 || dst.right < SCR_WIDTH || dst.bottom < SCR_HEIGHT) {
+		sceGuScissor(0, 0, SCR_WIDTH, SCR_HEIGHT);
+		sceGuClearColor(0);
+		sceGuClear(GU_COLOR_BUFFER_BIT | GU_FAST_CLEAR_BIT);
+	}
+	if (layer->in_main_ram && layer->copy_first_y < layer->copy_end_y) {
+		sceGuCopyImage(GU_PSM_5551, 0, layer->copy_first_y,
+			layer->copy_width ? layer->copy_width : layer->width,
+			layer->copy_end_y - layer->copy_first_y, layer->stride, layer->buffer,
+			0, layer->copy_first_y, layer->stride, layer->vram_copy);
+		sceGuTexSync();
+		sceGuTexFlush();
+		layer->copy_first_y = layer->copy_end_y = 0;
+		layer->copy_width = 0;
+	}
+
+	sceGuScissor(dst.left, dst.top, dw, dh);
+	sceGuDisable(GU_ALPHA_TEST);
+	sceGuDisable(GU_BLEND);
+	sceGuEnable(GU_TEXTURE_2D);
+
+	sceGuTexMode(pixel_format, 0, 0, GU_FALSE);
+	sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
+	sceGuTexImage(0, layer->width, layer->height, layer->stride,
+		layer->in_main_ram ? layer->vram_copy : layer->buffer);
+	if (sw == dw && sh == dh)
+		sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+	else
+		sceGuTexFilter(GU_LINEAR, GU_LINEAR);
+
+	/* Batch all vertical cache-friendly slices into one GU_SPRITES call
+	 * (one sceGuGetMemory and one sceGeListUpdateStallAddr syscall). */
+	slices = (sw + SLICE_SIZE - 1) / SLICE_SIZE;
+	vertices = (video_sprite_vertex_t *)sceGuGetMemory(
+		(size_t)slices * 2 * sizeof(video_sprite_vertex_t));
+	v = vertices;
+	prev_x = dst.left;
+	for (j = 0; j < sw; j += SLICE_SIZE, v += 2) {
+		int next_j = j + SLICE_SIZE;
+		int next_x;
+		if (next_j < sw) {
+			next_x = dst.left + next_j * dw / sw;
+		} else {
+			next_j = sw;
+			next_x = dst.right;
+		}
+		v[0].u = src.left + j;
+		v[0].v = src.top;
+		v[0].color = 0xffff;
+		v[0].x = prev_x;
+		v[0].y = dst.top;
+		v[0].z = 0;
+
+		v[1].u = src.left + next_j;
+		v[1].v = src.bottom;
+		v[1].color = 0xffff;
+		v[1].x = next_x;
+		v[1].y = dst.bottom;
+		v[1].z = 0;
+
+		prev_x = next_x;
+	}
+	sceGuDrawArray(GU_SPRITES, TEXTURE_FLAGS, slices * 2, NULL, vertices);
+	psp->current_tex_layer = NULL;
+	psp->current_clut = NULL;
+}
+
 video_driver_t video_psp = {
 	"psp",
 	psp_init,
@@ -1708,4 +1825,5 @@ video_driver_t video_psp = {
 	psp_unlockDirectTexture,
 	psp_endFrameAsync,
 	psp_flipScreenQueued,
+	psp_presentDirectTexture,
 };

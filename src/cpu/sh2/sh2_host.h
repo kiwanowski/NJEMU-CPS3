@@ -74,8 +74,9 @@ void *sh2_host_get_mem_ptr(u32 a, u32 *mask, SH2 *sh2);
 int sh2_host_mem_is_rom(u32 a, SH2 *sh2);
 /* optional hook run before the guest instruction at sh2_host_hook_pc
    (0: disabled; set before code at that address is translated). It gets
-   the current value of guest register sh2_host_hook_reg: R0/R1 can live in
-   host registers, so sh2->r[] is not up to date inside translated code. */
+   the current value of guest register sh2_host_hook_reg: statically mapped
+   registers (R0, R3, SP/R15) live in host registers, so sh2->r[] is not up
+   to date inside translated code. */
 extern u32 sh2_host_hook_pc;
 extern int sh2_host_hook_reg;
 void REGPARM(2) sh2_host_pc_hook(SH2 *sh2, u32 reg);

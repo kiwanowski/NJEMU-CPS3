@@ -139,7 +139,7 @@ static bool gamepad_edges_armed;
 	Global Variables/Structures
 ******************************************************************************/
 
-uint8_t ALIGN16_DATA gulist[GULIST_SIZE];
+uint8_t __attribute__((aligned(64))) gulist[GULIST_SIZE];
 RECT full_rect = { 0, 0, SCR_WIDTH, SCR_HEIGHT };
 
 /******************************************************************************

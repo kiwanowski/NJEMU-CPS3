@@ -659,9 +659,15 @@ static uint64_t debug_draw_us, debug_upload_us;
 static const uint16_t *last_frame;
 static int last_frame_pitch;
 
+static uint16_t *ensure_frame_buffer(void)
+{
+	if (!frame_buffer)
+		frame_buffer = calloc(512 * 256, sizeof(uint16_t));
+	return frame_buffer;
+}
+
 static void present_frame(void)
 {
-	video_sprite_vertex_t v[2];
 	RECT src, dst;
 	int wide, pitch = 512;
 	uint16_t *target = NULL;
@@ -672,7 +678,9 @@ static void present_frame(void)
 	if (video_driver->lockDirectTexture)
 		target = video_driver->lockDirectTexture(video_data, TEXTURE_LAYER_FRAME, &pitch);
 	if (!target) {
-		target = frame_buffer;
+		target = ensure_frame_buffer();
+		if (!target)
+			return;
 		pitch = 512;
 	}
 	cps3_render(target, pitch, &frame_width, &frame_height);
@@ -692,17 +700,6 @@ static void present_frame(void)
 	if (debug_enabled)
 		debug_upload_us += ticker_driver->currentUs(ticker_data) - t1;
 
-	video_driver->beginFrame(video_data);
-	video_driver->startWorkFrame(video_data, 0);
-	video_driver->scissor(video_data, 0, 0, BUF_WIDTH, SCR_HEIGHT);
-
-	memset(v, 0, sizeof(v));
-	v[0].u = 0;            v[0].v = 0;
-	v[0].x = 0;            v[0].y = 0;
-	v[1].u = frame_width;  v[1].v = frame_height;
-	v[1].x = frame_width;  v[1].y = frame_height;
-	video_driver->blitSpriteVertices(video_data, TEXTURE_LAYER_FRAME, NULL, 0, 2, v);
-
 	src.left = 0;
 	src.top = 0;
 	src.right = frame_width;
@@ -710,7 +707,25 @@ static void present_frame(void)
 	wide = frame_width > CPS3_SCREEN_WIDTH;
 	dst = display_mode_presentation_rect_aspect(option_display_mode,
 		frame_width, frame_height, wide ? 16 : 4, wide ? 9 : 3);
-	video_driver->transferWorkFrame(video_data, &src, &dst);
+
+	video_driver->beginFrame(video_data);
+	if (video_driver->presentDirectTexture) {
+		video_driver->presentDirectTexture(video_data, TEXTURE_LAYER_FRAME, &src, &dst);
+	} else {
+		video_sprite_vertex_t v[2];
+
+		video_driver->startWorkFrame(video_data, 0);
+		video_driver->scissor(video_data, 0, 0, BUF_WIDTH, SCR_HEIGHT);
+
+		memset(v, 0, sizeof(v));
+		v[0].u = 0;            v[0].v = 0;
+		v[0].x = 0;            v[0].y = 0;
+		v[1].u = frame_width;  v[1].v = frame_height;
+		v[1].x = frame_width;  v[1].y = frame_height;
+		video_driver->blitSpriteVertices(video_data, TEXTURE_LAYER_FRAME, NULL, 0, 2, v);
+
+		video_driver->transferWorkFrame(video_data, &src, &dst);
+	}
 	if (video_driver->endFrameAsync)
 		video_driver->endFrameAsync(video_data);
 	else
@@ -1328,9 +1343,12 @@ static void debug_frame_done(int rendered)
 	debug_rendered += rendered;
 	if (debug_dump_every > 0 && (debug_frame % debug_dump_every) == 0) {
 		if (!rendered) {
-			cps3_render(frame_buffer, 512, &frame_width, &frame_height);
-			last_frame = frame_buffer;
-			last_frame_pitch = 512;
+			uint16_t *fb = ensure_frame_buffer();
+			if (fb) {
+				cps3_render(fb, 512, &frame_width, &frame_height);
+				last_frame = fb;
+				last_frame_pitch = 512;
+			}
 		}
 		debug_dump_frame();
 	}
@@ -1662,8 +1680,10 @@ static int cps3_drv_init(void)
 	debug_init();
 	drc_list_load();
 
-	frame_buffer = calloc(512 * 256, sizeof(uint16_t));
-	if (!frame_buffer) {
+	/* Only allocate the 256 KB fallback frame buffer when the backend cannot
+	   render directly into its texture (on PSP lockDirectTexture is used, so
+	   the saved 256 KB goes to the paged graphics flash pool below). */
+	if (!video_driver->lockDirectTexture && !ensure_frame_buffer()) {
 		error_memory("frame buffer");
 		return 0;
 	}

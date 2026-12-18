@@ -71,7 +71,7 @@ would run the full 419,466 cycles of every frame. FBNeo's speed-up check
 `sh2_host_hook_pc` marks the load and `sh2_host_pc_hook()` ends the time
 slice. FBNeo compares the SH-2 PC register, which inside a delay slot is
 the branch target; Red Earth's load sits in a delay slot, so
-`find_idle_hook()` hooks the branch in that case. R0, R1 and SR are
+`find_idle_hook()` hooks the branch in that case. R0, R3, R15 (SP) and SR are
 statically mapped host registers in the recompiler, so the hook receives
 the load's base register as an argument instead of reading `sh2->r[]`.
 `CPS3_NO_SPEEDHACK=1` disables it.

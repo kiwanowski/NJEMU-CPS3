@@ -54,9 +54,14 @@ endif()
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     list(APPEND COMMON_FLAGS
         -fsingle-precision-constant
-        -funroll-loops
         -fipa-pta
     )
+    # PSP's 16 KB 2-way I-cache (on both main CPU and ME) is easily overflowed
+    # by GCC's loop unrolling; hot loops in cps3_video/cps3/cps3_cache are
+    # structured explicitly instead.
+    if(NOT NJEMU_CPS3_PSP)
+        list(APPEND COMMON_FLAGS -funroll-loops)
+    endif()
 endif()
 
 set(WARNING_OPTIONS

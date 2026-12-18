@@ -12,16 +12,39 @@
 
 ******************************************************************************/
 
-/* one line of a 16x16 tilemap tile */
-static void DRAW(drawgfx_tile_line)(uint32_t code, uint32_t pal, int flipx, int flipy,
-	int x, int y, int drawline)
+/* fast path for 1:1 unclipped sprites (TRANSPARENCY_PEN_INDEX, w=16, h=16,
+   horizontally inside 0..gfx_max_x), pre-classified in emit_tile() */
+static DRAW_ATTR void DRAW(draw_tile_1x1)(const draw_cmd_t *c)
 {
-	uint32_t base = (code * 256 + 16 * (flipy ? (15 - (drawline - y)) : (drawline - y))) & (CPS3_CRAM_SIZE - 1);
+	int sy = c->sy;
+	int y0 = sy > clip_y0 ? sy : clip_y0;
+	int y1 = sy + 15 < clip_y1 ? sy + 15 : clip_y1;
+	uint32_t *dest = DEST_ROW(y0) + c->sx;
+	const uint8_t *tile = cps3.cram + ((uint32_t)c->code << 8);
+	uint32_t cls = c->u.fast.cls;
+	uint32_t palv = c->u.fast.palv;
+	int flipx = c->flags & CMD_FLAG_FLIPX;
+	int flipy = c->flags & CMD_FLAG_FLIPY;
+	int y;
 
-	draw_row16(DEST_ROW(drawline) + x, cps3.cram + base, pal, flipx);
+	if (cls == ROW_ALL_OPAQUE) {
+		int tr = flipy ? 15 - (y0 - sy) : (y0 - sy);
+		uint32_t ctrl = ((uint32_t)(y1 - y0 + 1) << 2) |
+			(flipy ? 2u : 0u) | (flipx ? 1u : 0u);
+		draw_rows16_opaque(dest, tile + (tr << 4), palv, ctrl, row_pitch);
+	} else {
+		for (y = y0; y <= y1; y++, dest += row_pitch) {
+			int tr = flipy ? 15 - (y - sy) : (y - sy);
+			uint32_t rc = (cls >> (2 * tr)) & 3;
+			if (rc == ROW_OPAQUE)
+				draw_row16_opaque(dest, tile + (tr << 4), palv, flipx);
+			else if (rc == ROW_MIXED)
+				draw_row16_mixed(dest, tile + (tr << 4), palv, flipx);
+		}
+	}
 }
 
-static void DRAW(drawgfx_zoom)(uint32_t code, uint32_t pal, int flipx, int flipy,
+static DRAW_ATTR void DRAW(drawgfx_zoom)(uint32_t code, uint32_t pal, int flipx, int flipy,
 	int sx, int sy, int scalex, int scaley, int alpha, int transparency)
 {
 	uint32_t source_base;
@@ -39,14 +62,20 @@ static void DRAW(drawgfx_zoom)(uint32_t code, uint32_t pal, int flipx, int flipy
 		int ey = sy + sprite_screen_height;
 		int dx, dy, x_index_base, y_index, x, y;
 		const uint8_t *cram = cps3.cram;
+		uint32_t cls;
 
 		/* nothing visible: skip the setup (most tiles of a large sprite) */
 		if ((ex < gfx_max_x + 1 ? ex : gfx_max_x + 1) <= (sx < 0 ? 0 : sx) ||
 		    (ey < clip_y1 + 1 ? ey : clip_y1 + 1) <= (sy < clip_y0 ? clip_y0 : sy))
 			return;
-		/* 16 texels over 16 pixels is by far the common case */
-		dx = sprite_screen_width == 16 ? 0x10000 : (16 << 16) / sprite_screen_width;
-		dy = sprite_screen_height == 16 ? 0x10000 : (16 << 16) / sprite_screen_height;
+
+		cls = cram_tile_class(source_base >> 8);
+		if (cls == ROW_ALL_BLANK)
+			return;
+
+		/* table lookup replaces hardware divides on MIPS (w, h <= 129) */
+		dx = inv16_step(sprite_screen_width);
+		dy = inv16_step(sprite_screen_height);
 
 		if (flipx) {
 			x_index_base = (sprite_screen_width - 1) * dx;
@@ -79,33 +108,53 @@ static void DRAW(drawgfx_zoom)(uint32_t code, uint32_t pal, int flipx, int flipy
 		if (ex > sx) {
 			uint32_t palv = (uint32_t)pal << alpha;
 			if (transparency == TRANSPARENCY_PEN_INDEX &&
-			    (dx == 0x10000 || dx == -0x10000) && (dy == 0x10000 || dy == -0x10000)) {
-				/* 1:1 scale: one source texel per pixel */
+			    (dx == 0x10000 || dx == -0x10000) &&
+			    (dy == 0x10000 || dy == -0x10000)) {
+				/* 1:1 sprite: one source texel per pixel */
 				int xs = x_index_base >> 16, xstep = dx >> 16;
 
-				if (ex - sx == 16 && xs == (xstep < 0 ? 15 : 0)) {
-					/* unclipped horizontally: whole 16 pixel rows */
+				if (!strip_mode && ex - sx == 16 && xs == (xstep < 0 ? 15 : 0)) {
+					/* unclipped horizontally: whole 16 pixel rows (full-screen path only) */
 					uint32_t *dest = DEST_ROW(sy) + sx;
 					const uint8_t *tile = cram + source_base;
-					uint32_t cls = cram_tile_class(source_base >> 8);
-					for (y = sy; y < ey; y++, dest += row_pitch) {
-						int tr = y_index >> 16;
-						draw_row16_class(dest, tile + tr * 16, palv, xstep < 0, (cls >> (2 * tr)) & 3);
-						y_index += dy;
+					int fx = xstep < 0;
+					if (cls == ROW_ALL_OPAQUE) {
+						uint32_t ctrl = ((uint32_t)(ey - sy) << 2) |
+							(dy < 0 ? 2u : 0u) | (fx ? 1u : 0u);
+						draw_rows16_opaque(dest, tile + ((y_index >> 16) << 4),
+							palv, ctrl, row_pitch);
+					} else {
+						for (y = sy; y < ey; y++, dest += row_pitch) {
+							int tr = y_index >> 16;
+							uint32_t rc = (cls >> (2 * tr)) & 3;
+							if (rc == ROW_OPAQUE)
+								draw_row16_opaque(dest, tile + (tr << 4), palv, fx);
+							else if (rc == ROW_MIXED)
+								draw_row16_mixed(dest, tile + (tr << 4), palv, fx);
+							y_index += dy;
+						}
 					}
 					return;
 				}
 				for (y = sy; y < ey; y++) {
-					const uint8_t *row = cram + source_base + (y_index >> 16) * 16;
-					const uint32_t *w = (const uint32_t *)row;
-					uint32_t *dest = DEST_ROW(y);
-					int xi = xs;
+					int tr = y_index >> 16;
+					uint32_t rc = (cls >> (2 * tr)) & 3;
 					y_index += dy;
-					if (!(w[0] | w[1] | w[2] | w[3]))
+					if (rc == ROW_BLANK)
 						continue;
-					for (x = sx; x < ex; x++, xi += xstep) {
-						uint8_t c = row[MEM_BE2(xi)];
-						if (c) dest[x] = palv | c;
+					{
+						const uint8_t *row = cram + source_base + (tr << 4);
+						uint32_t *dest = DEST_ROW(y);
+						int xi = xs;
+						if (rc == ROW_OPAQUE) {
+							for (x = sx; x < ex; x++, xi += xstep)
+								dest[x] = palv | row[MEM_BE2(xi)];
+						} else {
+							for (x = sx; x < ex; x++, xi += xstep) {
+								uint8_t c = row[MEM_BE2(xi)];
+								if (c) dest[x] = palv | c;
+							}
+						}
 					}
 				}
 			} else if (transparency == TRANSPARENCY_PEN_INDEX) {
@@ -114,75 +163,188 @@ static void DRAW(drawgfx_zoom)(uint32_t code, uint32_t pal, int flipx, int flipy
 				   character RAM, so FBNeo's address mask changes nothing
 				   and the BE16 byte swap stays inside the row. */
 				for (y = sy; y < ey; y++) {
-					const uint8_t *row = cram + source_base + (y_index >> 16) * 16;
-					uint32_t *dest = DEST_ROW(y);
-					int x_index = x_index_base;
-					for (x = sx; x < ex; x++) {
-						uint8_t c = row[MEM_BE2(x_index >> 16)];
-						if (c) dest[x] = palv | c;
-						x_index += dx;
-					}
+					int tr = y_index >> 16;
+					uint32_t rc = (cls >> (2 * tr)) & 3;
 					y_index += dy;
+					if (rc == ROW_BLANK)
+						continue;
+					{
+						const uint8_t *row = cram + source_base + (tr << 4);
+						uint32_t *dest = DEST_ROW(y);
+						int x_index = x_index_base;
+						if (rc == ROW_OPAQUE) {
+							for (x = sx; x < ex; x++) {
+								dest[x] = palv | row[MEM_BE2(x_index >> 16)];
+								x_index += dx;
+							}
+						} else {
+							for (x = sx; x < ex; x++) {
+								uint8_t c = row[MEM_BE2(x_index >> 16)];
+								if (c) dest[x] = palv | c;
+								x_index += dx;
+							}
+						}
+					}
 				}
 			} else {
 				for (y = sy; y < ey; y++) {
-					const uint8_t *row = cram + source_base + (y_index >> 16) * 16;
-					uint32_t *dest = DEST_ROW(y);
-					int x_index = x_index_base;
-					for (x = sx; x < ex; x++) {
-						uint8_t c = row[MEM_BE2(x_index >> 16)];
-						if (c) {
-							if (alpha == 6)
-								dest[x] |= (c & 0xf) << 13;
-							else
-								dest[x] |= ((c & 1) << 15) | ((pal & 0x1) << 16);
-						}
-						x_index += dx;
-					}
+					int tr = y_index >> 16;
+					uint32_t rc = (cls >> (2 * tr)) & 3;
 					y_index += dy;
+					if (rc == ROW_BLANK)
+						continue;
+					{
+						const uint8_t *row = cram + source_base + (tr << 4);
+						uint32_t *dest = DEST_ROW(y);
+						int x_index = x_index_base;
+						for (x = sx; x < ex; x++) {
+							uint8_t c = row[MEM_BE2(x_index >> 16)];
+							if (c) {
+								if (alpha == 6)
+									dest[x] |= (c & 0xf) << 13;
+								else
+									dest[x] |= ((c & 1) << 15) | ((pal & 0x1) << 16);
+							}
+							x_index += dx;
+						}
+					}
 				}
 			}
 		}
 	}
 }
 
-static void DRAW(draw_tilemapsprite_line)(int drawline, const uint16_t *vregs, int tilemapnum)
+/* line-scroll tilemap helper, kept out-of-line so normal draw_tilemap stays
+   small (~1 KB) and spill-free in the hot 8 KB I-cache working set.
+   Batches consecutive lines in the same 16-line tile row that share identical
+   horizontal line-scroll (most non-floor bands in sfiii3/sfiii2), avoiding
+   redundant maprow + cram_class lookups and calling draw_rows16_opaque once. */
+static DRAW_COLD_ATTR void DRAW(draw_tilemap_linescroll)(int first, int count,
+	int scrolly, uint32_t base_scrollx, uint32_t mapbase, uint32_t linebase,
+	int columns, int last_line)
 {
-	uint32_t regs0 = cps3_vreg32(vregs, 8 + tilemapnum * 4 + 0);
-	uint32_t regs1 = cps3_vreg32(vregs, 8 + tilemapnum * 4 + 1);
-	uint32_t regs2 = cps3_vreg32(vregs, 8 + tilemapnum * 4 + 2);
-	int scrolly = ((regs0 & 0x0000ffff) >> 0) + 4;
-	int line = (drawline + scrolly) & 0x3ff;
-	uint32_t mapbase, linebase;
-	int linescroll_enable, scrollx, tileline, tilesubline, x;
+	const uint8_t *spr = cps3.spr;
+	const uint8_t *cram = cps3.cram;
+	int rpitch = row_pitch;
+	int cy0 = clip_y0;
+	int yy = 0;
 
-	if (!(regs1 & 0x00008000))
-		return;
+	while (yy < count) {
+		int drawline = (first + yy) & 0x3ff;
+		int line, sub, max_rows, rows, sx_col, xoff, x, r;
+		uint32_t line_sx, scrollx;
+		const uint8_t *maprow;
+		uint32_t *dst_base;
 
-	mapbase  = ((regs2 & 0x007f0000) >> 16) << 10;
-	linebase = ((regs2 & 0x7f000000) >> 24) << 10;
-	linescroll_enable = (regs1 & 0x00004000);
-	tileline = (line / 16) + 1;
-	tilesubline = line % 16;
+		if (drawline > last_line) {
+			yy += 0x400 - drawline;
+			continue;
+		}
+		if (drawline < cy0) {
+			yy += cy0 - drawline;
+			continue;
+		}
+		line = (drawline + scrolly) & 0x3ff;
+		sub = line & 15;
+		max_rows = 16 - sub;
+		if (max_rows > count - yy)
+			max_rows = count - yy;
+		if (max_rows > last_line + 1 - drawline)
+			max_rows = last_line + 1 - drawline;
+		line_sx = (spr32(spr, linebase + ((line + 16) & 0x3ff)) >> 16) & 0x3ff;
+		rows = 1;
+		while (rows < max_rows &&
+		       ((spr32(spr, linebase + ((line + rows + 16) & 0x3ff)) >> 16) & 0x3ff) == line_sx)
+			rows++;
+		scrollx = base_scrollx + line_sx;
+		sx_col = (int)(scrollx >> 4);
+		xoff = (int)(scrollx & 15);
+		maprow = spr + (((mapbase + (((line >> 4) + 1) & 63) * 64) * 4) & (CPS3_SPR_SIZE - 1));
+		dst_base = DEST_ROW(drawline) - xoff;
 
-	scrollx = (regs0 & 0xffff0000) >> 16;
-	if (linescroll_enable)
-		scrollx += (spr32(cps3.spr, linebase + ((line + 16) & 0x3ff)) >> 16) & 0x3ff;
+		if (rows == 1) {
+			for (x = 0; x < columns; x++) {
+				uint32_t col = (uint32_t)(x + sx_col) & 63u;
+#if CPU_IS_LE
+				const uint16_t *cell = (const uint16_t *)(maprow + (col << 2));
+				uint32_t tile = (cell[0] >> 1) & (CRAM_TILES - 1);
+#else
+				uint32_t dat = be16_rd32(maprow, col * 4);
+				uint32_t tile = ((dat & 0xfffe0000) >> 17) & (CRAM_TILES - 1);
+#endif
+				uint32_t cls = cram_tile_class(tile);
+				uint32_t lo, rc;
+				int yflip, tr;
 
-	if (drawline > gfx_max_y + 4)
-		return;
+				if (cls == ROW_ALL_BLANK)
+					continue;
+#if CPU_IS_LE
+				lo = cell[1];
+#else
+				lo = dat;
+#endif
+				yflip = (lo & 0x0800) >> 11;
+				tr = yflip ? 15 - sub : sub;
+				rc = (cls >> (2 * tr)) & 3;
+				if (rc == ROW_BLANK)
+					continue;
+				{
+					uint32_t colour = (lo & 0x01ff) << ((lo & 0x0200) ? 6 : 8);
+					int xflip = (lo & 0x1000) >> 12;
+					const uint8_t *row = cram + (tile << 8) + (tr << 4);
+					if (rc == ROW_OPAQUE)
+						draw_row16_opaque(dst_base + (x << 4), row, colour, xflip);
+					else
+						draw_row16_mixed(dst_base + (x << 4), row, colour, xflip);
+				}
+			}
+		} else {
+			for (x = 0; x < columns; x++) {
+				uint32_t col = (uint32_t)(x + sx_col) & 63u;
+#if CPU_IS_LE
+				const uint16_t *cell = (const uint16_t *)(maprow + (col << 2));
+				uint32_t tile = (cell[0] >> 1) & (CRAM_TILES - 1);
+#else
+				uint32_t dat = be16_rd32(maprow, col * 4);
+				uint32_t tile = ((dat & 0xfffe0000) >> 17) & (CRAM_TILES - 1);
+#endif
+				uint32_t cls = cram_tile_class(tile);
+				uint32_t lo, colour;
+				int yflip, xflip;
+				uint32_t *dst;
+				const uint8_t *tbase;
 
-	for (x = 0; x < (gfx_max_x / 16) + 2; x++) {
-		uint32_t dat = spr32(cps3.spr, mapbase + ((tileline & 63) * 64) + ((x + scrollx / 16) & 63));
-		uint32_t tileno = (dat & 0xfffe0000) >> 17;
-		uint32_t colour = (dat & 0x000001ff) >> 0;
-		int bpp   = (dat & 0x00000200) >> 9;
-		int yflip = (dat & 0x00000800) >> 11;
-		int xflip = (dat & 0x00001000) >> 12;
+				if (cls == ROW_ALL_BLANK)
+					continue;
+#if CPU_IS_LE
+				lo = cell[1];
+#else
+				lo = dat;
+#endif
+				colour = (lo & 0x01ff) << ((lo & 0x0200) ? 6 : 8);
+				yflip = (lo & 0x0800) >> 11;
+				xflip = (lo & 0x1000) >> 12;
+				dst = dst_base + (x << 4);
+				tbase = cram + (tile << 8);
 
-		colour <<= bpp ? 6 : 8;
-		DRAW(drawgfx_tile_line)(tileno, colour, xflip, yflip, (x * 16) - scrollx % 16,
-			drawline - tilesubline, drawline);
+				if (cls == ROW_ALL_OPAQUE) {
+					uint32_t ctrl = ((uint32_t)rows << 2) |
+						(yflip ? 2u : 0u) | (xflip ? 1u : 0u);
+					const uint8_t *row = tbase + ((yflip ? 15 - sub : sub) << 4);
+					draw_rows16_opaque(dst, row, colour, ctrl, rpitch);
+				} else {
+					for (r = 0; r < rows; r++, dst += rpitch) {
+						int s = sub + r, tr = yflip ? 15 - s : s;
+						uint32_t rc = (cls >> (2 * tr)) & 3;
+						if (rc == ROW_OPAQUE)
+							draw_row16_opaque(dst, tbase + (tr << 4), colour, xflip);
+						else if (rc == ROW_MIXED)
+							draw_row16_mixed(dst, tbase + (tr << 4), colour, xflip);
+					}
+				}
+			}
+		}
+		yy += rows;
 	}
 }
 
@@ -190,87 +352,120 @@ static void DRAW(draw_tilemapsprite_line)(int drawline, const uint16_t *vregs, i
    sprite list's tilemap entries request them. Every line and every tile
    column is written at most once, so drawing tile by tile instead of line
    by line gives the same result while decoding each tile once per block. */
-static void DRAW(draw_tilemap)(int first, int count, const uint16_t *vregs, int tilemapnum)
+static DRAW_ATTR void DRAW(draw_tilemap)(int first, int count, const uint16_t *vregs, int tilemapnum)
 {
 	uint32_t regs0 = cps3_vreg32(vregs, 8 + tilemapnum * 4 + 0);
 	uint32_t regs1 = cps3_vreg32(vregs, 8 + tilemapnum * 4 + 1);
 	uint32_t regs2 = cps3_vreg32(vregs, 8 + tilemapnum * 4 + 2);
 	/* FBNeo draws one line below the screen; nothing ever reads it */
 	int last_line = strip_mode ? clip_y1 : gfx_max_y + 1;
-	int scrolly, scrollx, columns, xoff, yy;
-	uint32_t mapbase;
+	int scrolly, columns, yy;
+	uint32_t mapbase, base_scrollx;
 
 	if (!(regs1 & 0x00008000))
 		return;
 
-	if (regs1 & 0x00004000) {
-		/* line scroll: every line has its own horizontal offset */
-		for (yy = 0; yy < count; yy++) {
-			int drawline = (first + yy) & 0x3ff;
-			if (drawline >= clip_y0 && drawline <= last_line)
-				DRAW(draw_tilemapsprite_line)(drawline, vregs, tilemapnum);
-		}
+	scrolly = ((regs0 & 0x0000ffff) >> 0) + 4;
+	base_scrollx = (regs0 & 0xffff0000) >> 16;
+	mapbase = ((regs2 & 0x007f0000) >> 16) << 10;
+	columns = (gfx_max_x / 16) + 2;
+
+	if (__builtin_expect((regs1 & 0x00004000) != 0, 0)) {
+		uint32_t linebase = ((regs2 & 0x7f000000) >> 24) << 10;
+		DRAW(draw_tilemap_linescroll)(first, count, scrolly, base_scrollx,
+			mapbase, linebase, columns, last_line);
 		return;
 	}
 
-	scrolly = ((regs0 & 0x0000ffff) >> 0) + 4;
-	scrollx = (regs0 & 0xffff0000) >> 16;
-	mapbase = ((regs2 & 0x007f0000) >> 16) << 10;
-	columns = (gfx_max_x / 16) + 2;
-	xoff = scrollx % 16;
+	{
+		const uint8_t *spr = cps3.spr;
+		const uint8_t *cram = cps3.cram;
+		int rpitch = row_pitch;
+		int cy0 = clip_y0;
+		int sx_col = (int)(base_scrollx >> 4);
+		int xoff = (int)(base_scrollx & 15);
 
-	yy = 0;
-	while (yy < count) {
-		int drawline = (first + yy) & 0x3ff;
-		int line, sub, rows, x, r;
-		const uint8_t *maprow;
+		yy = 0;
+		while (yy < count) {
+			int drawline = (first + yy) & 0x3ff;
+			int line, sub, rows, x, r;
+			const uint8_t *maprow;
+			uint32_t *dst_base;
 
-		if (drawline > last_line) {
-			/* skip to the next visible line (the range may wrap to 0) */
-			int skip = 0x400 - drawline;
-			yy += skip;
-			continue;
-		}
-		if (drawline < clip_y0) {
-			yy += clip_y0 - drawline;
-			continue;
-		}
-		/* lines drawline.. that share one row of tiles */
-		line = (drawline + scrolly) & 0x3ff;
-		sub = line % 16;
-		rows = 16 - sub;
-		if (rows > count - yy)
-			rows = count - yy;
-		if (rows > last_line + 1 - drawline)
-			rows = last_line + 1 - drawline;
-		maprow = cps3.spr + (((mapbase + (((line / 16) + 1) & 63) * 64) * 4) & (CPS3_SPR_SIZE - 1));
-
-		for (x = 0; x < columns; x++) {
-			uint32_t dat = be16_rd32(maprow, ((x + scrollx / 16) & 63) * 4);
-			uint32_t tileno = (dat & 0xfffe0000) >> 17;
-			uint32_t colour = (dat & 0x000001ff) >> 0;
-			int bpp   = (dat & 0x00000200) >> 9;
-			int yflip = (dat & 0x00000800) >> 11;
-			int xflip = (dat & 0x00001000) >> 12;
-			uint32_t *dst = DEST_ROW(drawline) + x * 16 - xoff;
-			uint32_t tile = tileno & (CRAM_TILES - 1);
-			const uint8_t *tbase = cps3.cram + (tile << 8);
-			uint32_t cls = cram_tile_class(tile);
-
-			colour <<= bpp ? 6 : 8;
-			for (r = 0; r < rows; r++, dst += row_pitch) {
-				int s = sub + r, tr = yflip ? 15 - s : s;
-				draw_row16_class(dst, tbase + tr * 16, colour, xflip, (cls >> (2 * tr)) & 3);
+			if (drawline > last_line) {
+				/* skip to the next visible line (the range may wrap to 0) */
+				yy += 0x400 - drawline;
+				continue;
 			}
+			if (drawline < cy0) {
+				yy += cy0 - drawline;
+				continue;
+			}
+			/* lines drawline.. that share one row of tiles */
+			line = (drawline + scrolly) & 0x3ff;
+			sub = line & 15;
+			rows = 16 - sub;
+			if (rows > count - yy)
+				rows = count - yy;
+			if (rows > last_line + 1 - drawline)
+				rows = last_line + 1 - drawline;
+			maprow = spr + (((mapbase + (((line >> 4) + 1) & 63) * 64) * 4) & (CPS3_SPR_SIZE - 1));
+			dst_base = DEST_ROW(drawline) - xoff;
+
+			for (x = 0; x < columns; x++) {
+				uint32_t col = (uint32_t)(x + sx_col) & 63u;
+#if CPU_IS_LE
+				const uint16_t *cell = (const uint16_t *)(maprow + (col << 2));
+				uint32_t tile = (cell[0] >> 1) & (CRAM_TILES - 1);
+#else
+				uint32_t dat = be16_rd32(maprow, col * 4);
+				uint32_t tile = ((dat & 0xfffe0000) >> 17) & (CRAM_TILES - 1);
+#endif
+				uint32_t cls = cram_tile_class(tile);
+				uint32_t lo, colour;
+				int yflip, xflip;
+				uint32_t *dst;
+				const uint8_t *tbase;
+
+				if (cls == ROW_ALL_BLANK)
+					continue;
+#if CPU_IS_LE
+				lo = cell[1];
+#else
+				lo = dat;
+#endif
+				colour = (lo & 0x01ff) << ((lo & 0x0200) ? 6 : 8);
+				yflip = (lo & 0x0800) >> 11;
+				xflip = (lo & 0x1000) >> 12;
+				dst = dst_base + (x << 4);
+				tbase = cram + (tile << 8);
+
+				if (cls == ROW_ALL_OPAQUE) {
+					uint32_t ctrl = ((uint32_t)rows << 2) |
+						(yflip ? 2u : 0u) | (xflip ? 1u : 0u);
+					const uint8_t *row = tbase + ((yflip ? 15 - sub : sub) << 4);
+					draw_rows16_opaque(dst, row, colour, ctrl, rpitch);
+				} else {
+					for (r = 0; r < rows; r++, dst += rpitch) {
+						int s = sub + r, tr = yflip ? 15 - s : s;
+						uint32_t rc = (cls >> (2 * tr)) & 3;
+						if (rc == ROW_OPAQUE)
+							draw_row16_opaque(dst, tbase + (tr << 4), colour, xflip);
+						else if (rc == ROW_MIXED)
+							draw_row16_mixed(dst, tbase + (tr << 4), colour, xflip);
+					}
+				}
+			}
+			yy += rows;
 		}
-		yy += rows;
 	}
 }
 
 /* the text layer's cells (text_record()) over the lines clip_y0..clip_y1,
    drawn after everything else as drawgfx_ss() draws them: rows of 8 4-bit
-   pixels in logical bytes 1, 3, 5 and 7, low nibble first, pen 0 clear */
-static void DRAW(draw_text)(void)
+   pixels in logical bytes 1, 3, 5 and 7, low nibble first, pen 0 clear.
+   Kept out-of-line so draw_strip stays compact inside the 8 KB I-cache core. */
+static DRAW_COLD_ATTR void DRAW(draw_text)(void)
 {
 	int r, r1 = clip_y1 >> 3;
 
@@ -291,13 +486,26 @@ static void DRAW(draw_text)(void)
 				uint32_t *dst = DEST_ROW(l) + c->x;
 				uint8_t px[8];
 				int b;
+#if CPU_IS_LE
+				uint32_t w0 = ((const uint32_t *)row)[0];
+				uint32_t w1 = ((const uint32_t *)row)[1];
+				uint8_t b0, b1, b2, b3;
 
-				if (!(row[MEM_BE2(1)] | row[MEM_BE2(3)] | row[MEM_BE2(5)] | row[MEM_BE2(7)]))
+				if (!((w0 | w1) & 0x00ff00ffu))
 					continue;
-				px[0] = row[MEM_BE2(1)] & 0xf; px[1] = row[MEM_BE2(1)] >> 4;
-				px[2] = row[MEM_BE2(3)] & 0xf; px[3] = row[MEM_BE2(3)] >> 4;
-				px[4] = row[MEM_BE2(5)] & 0xf; px[5] = row[MEM_BE2(5)] >> 4;
-				px[6] = row[MEM_BE2(7)] & 0xf; px[7] = row[MEM_BE2(7)] >> 4;
+				b0 = (uint8_t)w0; b1 = (uint8_t)(w0 >> 16);
+				b2 = (uint8_t)w1; b3 = (uint8_t)(w1 >> 16);
+#else
+				uint8_t b0 = row[MEM_BE2(1)], b1 = row[MEM_BE2(3)];
+				uint8_t b2 = row[MEM_BE2(5)], b3 = row[MEM_BE2(7)];
+
+				if (!(b0 | b1 | b2 | b3))
+					continue;
+#endif
+				px[0] = b0 & 0xf; px[1] = b0 >> 4;
+				px[2] = b1 & 0xf; px[3] = b1 >> 4;
+				px[4] = b2 & 0xf; px[5] = b2 >> 4;
+				px[6] = b3 & 0xf; px[7] = b3 >> 4;
 				if (c->flip & 1) {
 					for (b = 0; b < 8; b++)
 						if (px[b]) dst[7 - b] = base | px[b];

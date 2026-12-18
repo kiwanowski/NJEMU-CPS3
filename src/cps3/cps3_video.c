@@ -64,7 +64,7 @@ static cps3_resolve_frame_t resolve_frame;
 static const cps3_worker_t test_resolver;   /* CPS3_TEST_RESOLVER, below */
 
 static uint32_t *strip_alloc;
-static uint32_t *strip_buf;                  /* column 0 of the band's first line */
+static uint32_t *strip_buf;                  /* strip_buf[-16] is 64-byte aligned */
 static int strips_disabled;                  /* CPS3_NO_STRIPS: full-screen path */
 /* width of the last strip-rendered frame, 0 once the full-screen buffer
    has been brought up to date (see cps3_render) */
@@ -77,19 +77,43 @@ static int row_origin, row_pitch, clip_y0, clip_y1, strip_mode;
 #define DEST_ROW(y)  (row_base + ((y) - row_origin) * row_pitch)
 
 /* recorded draw of the sprite list (strip_mode) */
+enum {
+	CMD_TILE_ZOOM = 0,
+	CMD_TILE_1X1  = 1,
+	CMD_TILEMAP   = 2
+};
+#define CMD_FLAG_FLIPX  0x01
+#define CMD_FLAG_FLIPY  0x02
+#define CMD_FLAG_ALPHA6 0x04
+#define CMD_FLAG_BLEND  0x08
+
 typedef struct draw_cmd
 {
-	uint32_t code;          /* tile number; tilemap number for tilemaps */
-	int32_t sx, sy;         /* tilemaps: first line, line count */
-	int32_t scalex, scaley;
+	union {
+		struct { int32_t scalex, scaley; } zoom;
+		struct { uint32_t palv, cls; } fast;
+	} u;
+	int16_t sx, sy;         /* tilemaps: first line, line count */
+	uint16_t code;          /* masked tile index or tilemap number */
 	uint16_t pal;
-	uint8_t flipx, flipy, alpha, trans, tilemap, s0, s1;  /* s0..s1: strips */
+	uint8_t kind, flags, s0, s1;  /* s0..s1: strips */
 } draw_cmd_t;
 static draw_cmd_t *cmds;
 static uint32_t cmd_count, cmd_cap;
-static uint32_t *bucket_items, bucket_cap;
+static uint16_t *bucket_items;
+static uint32_t bucket_cap;
 static uint32_t bucket_start[MAX_STRIPS + 1];
 static int recording;
+
+/* precomputed (16 << 16) / n for n = 1..131: removes hardware divides from
+   drawgfx_zoom() on MIPS (sprite tile dimensions are at most 129) */
+#define INV16_MAX 132
+static uint32_t inv16_tab[INV16_MAX];
+
+static inline int inv16_step(int n)
+{
+	return (unsigned)n < INV16_MAX ? (int)inv16_tab[n] : (16 << 16) / n;
+}
 
 /* The text layer in the strips of a 1:1 frame: text_record() lists the
    cells draw_ss_layer() would draw, in its order, and each strip draws
@@ -112,10 +136,36 @@ static int text_in_strips;                      /* this frame's text: in the str
 static uint64_t text_strip_us;                  /* main CPU's draw_text() time */
 
 /* character RAM row classes (see cps3_cram_invalidate) */
-#define ROW_BLANK   1
-#define ROW_OPAQUE  2
-#define ROW_MIXED   3
+#define ROW_BLANK       1
+#define ROW_OPAQUE      2
+#define ROW_MIXED       3
+#define ROW_ALL_BLANK   0x55555555u
+#define ROW_ALL_OPAQUE  0xaaaaaaaau
 #define CRAM_TILES  (CPS3_CRAM_SIZE >> 8)
+
+/* On PSP, keep hot per-strip main-CPU functions contiguous in one .text.*
+   subsection (< 8 KB = 1 way of the 16 KB 2-way I-cache) so every hot set
+   leaves its second way free for syscalls, interrupts, and sound mixing.
+   Keep hot leaf row blitters/resolvers out-of-line and 64-byte aligned so main
+   CPU and ME share a single compact copy, and split cold/infrequent helpers
+   out of .text.cps3_strip. */
+#ifdef __PSP__
+#define CPS3_STRIP_CODE     __attribute__((section(".text.cps3_strip")))
+#define CPS3_STRIP_NOINLINE __attribute__((noinline, section(".text.cps3_strip")))
+#define CPS3_ME_CODE        __attribute__((section(".text.cps3_me")))
+#define CPS3_ME_NOINLINE    __attribute__((noinline, section(".text.cps3_me")))
+#define CPS3_LEAF_ATTR      __attribute__((noinline, aligned(64), section(".text.cps3_strip")))
+#define CPS3_COLD_LEAF_ATTR __attribute__((noinline, aligned(64)))
+#define CPS3_NOINLINE       __attribute__((noinline))
+#else
+#define CPS3_STRIP_CODE
+#define CPS3_STRIP_NOINLINE
+#define CPS3_ME_CODE
+#define CPS3_ME_NOINLINE
+#define CPS3_LEAF_ATTR      inline
+#define CPS3_COLD_LEAF_ATTR inline
+#define CPS3_NOINLINE
+#endif
 /* on cache lines of its own: the second processor writes classes too */
 static void *cram_class_alloc;
 static uint32_t *cram_class;
@@ -202,6 +252,12 @@ int cps3_video_init(void)
 		return 0;
 	/* 64-byte aligned lines, 16 columns of margin on the left */
 	strip_buf = (uint32_t *)(((uintptr_t)strip_alloc + 63) & ~(uintptr_t)63) + 16;
+	{
+		int i;
+		inv16_tab[0] = 0;
+		for (i = 1; i < INV16_MAX; i++)
+			inv16_tab[i] = (16u << 16) / (uint32_t)i;
+	}
 	strip_frames_width = 0;
 	strips_disabled = getenv("CPS3_NO_STRIPS") != NULL;
 	if (getenv("CPS3_STRIP_ROWS"))
@@ -314,28 +370,6 @@ static void drawgfx_ss(uint16_t *out, int pitch, uint32_t code, uint32_t pal,
 	}
 }
 
-/* one 16 pixel row of an 8bpp tile (row: 16-byte aligned character RAM);
-   pen 0 is transparent. Shared by tilemaps and unclipped 1:1 sprites. */
-static inline void draw_row16(uint32_t *dst, const uint8_t *row, uint32_t pal, int flipx)
-{
-	const uint32_t *w = (const uint32_t *)row;
-	int k;
-
-	if (!(w[0] | w[1] | w[2] | w[3]))
-		return;                                  /* fully transparent */
-	if (flipx) {
-		for (k = 0; k < 16; k++) {
-			uint8_t c = row[MEM_BE2(k)];
-			if (c) dst[15 - k] = c | pal;
-		}
-	} else {
-		for (k = 0; k < 16; k++) {
-			uint8_t c = row[MEM_BE2(k)];
-			if (c) dst[k] = c | pal;
-		}
-	}
-}
-
 /* Character RAM row classes: 2 bits for each 16-byte row of a 256-byte
    tile, 0 while the tile has not been classified. Fully opaque rows are
    drawn without per-pixel tests and blank rows are skipped. Every writer of
@@ -384,7 +418,7 @@ uint32_t cps3_cram_newest(uint32_t start, uint32_t len)
 	return newest;
 }
 
-static uint32_t cram_classify(uint32_t tile)
+static __attribute__((noinline)) uint32_t cram_classify(uint32_t tile)
 {
 	const uint32_t *w = (const uint32_t *)(cps3.cram + (tile << 8));
 	uint32_t cls = 0;
@@ -408,33 +442,181 @@ static inline uint32_t cram_tile_class(uint32_t tile)
 	return cls ? cls : cram_classify(tile);
 }
 
-/* draw_row16() for a row whose class is known */
-static inline void draw_row16_class(uint32_t *dst, const uint8_t *row, uint32_t pal,
-	int flipx, uint32_t cls)
+/* 16-pixel opaque row of a 16-byte aligned character RAM tile: 4 word loads
+   on LE (BE16 byte layout: byte0=px1, byte1=px0, byte2=px3, byte3=px2).
+   Non-flipped is ~90% of calls, so keep it first as a leaf with zero spills. */
+static CPS3_LEAF_ATTR void draw_row16_opaque(uint32_t *dst, const uint8_t *row,
+	uint32_t pal, int flipx)
 {
-	int k;
+#if CPU_IS_LE
+	const uint32_t *w = (const uint32_t *)row;
 
-	if (cls == ROW_OPAQUE) {
-		if (flipx) {
-			for (k = 0; k < 16; k++)
-				dst[15 - k] = row[MEM_BE2(k)] | pal;
-		} else {
-			for (k = 0; k < 16; k++)
-				dst[k] = row[MEM_BE2(k)] | pal;
+	if (__builtin_expect(!flipx, 1)) {
+		uint32_t v0 = w[0], v1 = w[1];
+		dst[0]  = ((v0 >> 8) & 0xffu) | pal;
+		dst[1]  = (v0 & 0xffu) | pal;
+		dst[2]  = (v0 >> 24) | pal;
+		dst[3]  = ((v0 >> 16) & 0xffu) | pal;
+		dst[4]  = ((v1 >> 8) & 0xffu) | pal;
+		dst[5]  = (v1 & 0xffu) | pal;
+		dst[6]  = (v1 >> 24) | pal;
+		dst[7]  = ((v1 >> 16) & 0xffu) | pal;
+		v0 = w[2]; v1 = w[3];
+		dst[8]  = ((v0 >> 8) & 0xffu) | pal;
+		dst[9]  = (v0 & 0xffu) | pal;
+		dst[10] = (v0 >> 24) | pal;
+		dst[11] = ((v0 >> 16) & 0xffu) | pal;
+		dst[12] = ((v1 >> 8) & 0xffu) | pal;
+		dst[13] = (v1 & 0xffu) | pal;
+		dst[14] = (v1 >> 24) | pal;
+		dst[15] = ((v1 >> 16) & 0xffu) | pal;
+	} else {
+		uint32_t v0 = w[0], v1 = w[1];
+		dst[15] = ((v0 >> 8) & 0xffu) | pal;
+		dst[14] = (v0 & 0xffu) | pal;
+		dst[13] = (v0 >> 24) | pal;
+		dst[12] = ((v0 >> 16) & 0xffu) | pal;
+		dst[11] = ((v1 >> 8) & 0xffu) | pal;
+		dst[10] = (v1 & 0xffu) | pal;
+		dst[9]  = (v1 >> 24) | pal;
+		dst[8]  = ((v1 >> 16) & 0xffu) | pal;
+		v0 = w[2]; v1 = w[3];
+		dst[7]  = ((v0 >> 8) & 0xffu) | pal;
+		dst[6]  = (v0 & 0xffu) | pal;
+		dst[5]  = (v0 >> 24) | pal;
+		dst[4]  = ((v0 >> 16) & 0xffu) | pal;
+		dst[3]  = ((v1 >> 8) & 0xffu) | pal;
+		dst[2]  = (v1 & 0xffu) | pal;
+		dst[1]  = (v1 >> 24) | pal;
+		dst[0]  = ((v1 >> 16) & 0xffu) | pal;
+	}
+#else
+	int k;
+	if (!flipx) {
+		for (k = 0; k < 16; k++)
+			dst[k] = row[MEM_BE2(k)] | pal;
+	} else {
+		for (k = 0; k < 16; k++)
+			dst[15 - k] = row[MEM_BE2(k)] | pal;
+	}
+#endif
+}
+
+/* Multi-row 16-pixel opaque tile blitter: handles 1..16 consecutive rows in
+   one call for ROW_ALL_OPAQUE tiles (the common case in draw_tilemap and
+   draw_tile_1x1), amortizing call/flipx/loop overhead across the 4-line strip.
+   ctrl = (rows << 2) | (flipy ? 2 : 0) | (flipx ? 1 : 0). */
+static CPS3_LEAF_ATTR void draw_rows16_opaque(uint32_t *dst, const uint8_t *row,
+	uint32_t pal, uint32_t ctrl, int pitch)
+{
+	int rows = (int)(ctrl >> 2);
+	int step = (ctrl & 2) ? -16 : 16;
+	int flipx = (int)(ctrl & 1);
+#if CPU_IS_LE
+	if (__builtin_expect(!flipx, 1)) {
+		do {
+			const uint32_t *w = (const uint32_t *)row;
+			uint32_t v0 = w[0], v1 = w[1];
+			dst[0]  = ((v0 >> 8) & 0xffu) | pal;
+			dst[1]  = (v0 & 0xffu) | pal;
+			dst[2]  = (v0 >> 24) | pal;
+			dst[3]  = ((v0 >> 16) & 0xffu) | pal;
+			dst[4]  = ((v1 >> 8) & 0xffu) | pal;
+			dst[5]  = (v1 & 0xffu) | pal;
+			dst[6]  = (v1 >> 24) | pal;
+			dst[7]  = ((v1 >> 16) & 0xffu) | pal;
+			v0 = w[2]; v1 = w[3];
+			dst[8]  = ((v0 >> 8) & 0xffu) | pal;
+			dst[9]  = (v0 & 0xffu) | pal;
+			dst[10] = (v0 >> 24) | pal;
+			dst[11] = ((v0 >> 16) & 0xffu) | pal;
+			dst[12] = ((v1 >> 8) & 0xffu) | pal;
+			dst[13] = (v1 & 0xffu) | pal;
+			dst[14] = (v1 >> 24) | pal;
+			dst[15] = ((v1 >> 16) & 0xffu) | pal;
+			dst += pitch;
+			row += step;
+		} while (--rows > 0);
+	} else {
+		do {
+			const uint32_t *w = (const uint32_t *)row;
+			uint32_t v0 = w[0], v1 = w[1];
+			dst[15] = ((v0 >> 8) & 0xffu) | pal;
+			dst[14] = (v0 & 0xffu) | pal;
+			dst[13] = (v0 >> 24) | pal;
+			dst[12] = ((v0 >> 16) & 0xffu) | pal;
+			dst[11] = ((v1 >> 8) & 0xffu) | pal;
+			dst[10] = (v1 & 0xffu) | pal;
+			dst[9]  = (v1 >> 24) | pal;
+			dst[8]  = ((v1 >> 16) & 0xffu) | pal;
+			v0 = w[2]; v1 = w[3];
+			dst[7]  = ((v0 >> 8) & 0xffu) | pal;
+			dst[6]  = (v0 & 0xffu) | pal;
+			dst[5]  = (v0 >> 24) | pal;
+			dst[4]  = ((v0 >> 16) & 0xffu) | pal;
+			dst[3]  = ((v1 >> 8) & 0xffu) | pal;
+			dst[2]  = (v1 & 0xffu) | pal;
+			dst[1]  = (v1 >> 24) | pal;
+			dst[0]  = ((v1 >> 16) & 0xffu) | pal;
+			dst += pitch;
+			row += step;
+		} while (--rows > 0);
+	}
+#else
+	do {
+		draw_row16_opaque(dst, row, pal, flipx);
+		dst += pitch;
+		row += step;
+	} while (--rows > 0);
+#endif
+}
+
+/* 16-pixel mixed row: 4-pixel word loads with 4-pixel all-zero skip
+   (~35% of mixed words are all-zero). Keeps code compact for PSP I-cache. */
+static CPS3_LEAF_ATTR void draw_row16_mixed(uint32_t *restrict dst,
+	const uint8_t *restrict row, uint32_t pal, int flipx)
+{
+#if CPU_IS_LE
+	const uint32_t *w = (const uint32_t *)row;
+	int j;
+
+	if (__builtin_expect(!flipx, 1)) {
+		uint32_t *d = dst;
+		for (j = 0; j < 4; j++, d += 4) {
+			uint32_t v = w[j], c;
+			if (!v)
+				continue;
+			if ((c = (v >> 8) & 0xffu))  d[0] = c | pal;
+			if ((c = v & 0xffu))         d[1] = c | pal;
+			if ((c = v >> 24))           d[2] = c | pal;
+			if ((c = (v >> 16) & 0xffu)) d[3] = c | pal;
 		}
-	} else if (cls == ROW_MIXED) {
-		if (flipx) {
-			for (k = 0; k < 16; k++) {
-				uint8_t c = row[MEM_BE2(k)];
-				if (c) dst[15 - k] = c | pal;
-			}
-		} else {
-			for (k = 0; k < 16; k++) {
-				uint8_t c = row[MEM_BE2(k)];
-				if (c) dst[k] = c | pal;
-			}
+	} else {
+		uint32_t *d = dst + 12;
+		for (j = 0; j < 4; j++, d -= 4) {
+			uint32_t v = w[j], c;
+			if (!v)
+				continue;
+			if ((c = (v >> 8) & 0xffu))  d[3] = c | pal;
+			if ((c = v & 0xffu))         d[2] = c | pal;
+			if ((c = v >> 24))           d[1] = c | pal;
+			if ((c = (v >> 16) & 0xffu)) d[0] = c | pal;
 		}
 	}
+#else
+	int k;
+	if (!flipx) {
+		for (k = 0; k < 16; k++) {
+			uint8_t c = row[MEM_BE2(k)];
+			if (c) dst[k] = c | pal;
+		}
+	} else {
+		for (k = 0; k < 16; k++) {
+			uint8_t c = row[MEM_BE2(k)];
+			if (c) dst[15 - k] = c | pal;
+		}
+	}
+#endif
 }
 
 enum {
@@ -443,8 +625,12 @@ enum {
 };
 
 /* the drawing functions as the main CPU runs them */
-#define DRAW(name) name
+#define DRAW(name)      name
+#define DRAW_ATTR       CPS3_STRIP_CODE
+#define DRAW_COLD_ATTR  CPS3_NOINLINE
 #include "cps3/cps3_draw.inc"
+#undef DRAW_COLD_ATTR
+#undef DRAW_ATTR
 #undef DRAW
 
 /* and as the second processor runs them for variant S, with state of its
@@ -454,14 +640,18 @@ static struct __attribute__((aligned(CPS3_CACHE_LINE))) worker_state {
 	int row_origin, row_pitch, clip_y0, clip_y1;
 } worker;
 
-#define DRAW(name)  worker_##name
-#define row_base    worker.row_base
-#define row_origin  worker.row_origin
-#define row_pitch   worker.row_pitch
-#define clip_y0     worker.clip_y0
-#define clip_y1     worker.clip_y1
-#define strip_mode  1
+#define DRAW(name)      worker_##name
+#define DRAW_ATTR       CPS3_ME_CODE
+#define DRAW_COLD_ATTR  CPS3_ME_NOINLINE
+#define row_base        worker.row_base
+#define row_origin      worker.row_origin
+#define row_pitch       worker.row_pitch
+#define clip_y0         worker.clip_y0
+#define clip_y1         worker.clip_y1
+#define strip_mode      1
 #include "cps3/cps3_draw.inc"
+#undef DRAW_COLD_ATTR
+#undef DRAW_ATTR
 #undef DRAW
 #undef row_base
 #undef row_origin
@@ -470,16 +660,21 @@ static struct __attribute__((aligned(CPS3_CACHE_LINE))) worker_state {
 #undef clip_y1
 #undef strip_mode
 
-static draw_cmd_t *new_cmd(void)
+static CPS3_NOINLINE draw_cmd_t *grow_cmds(void)
 {
-	if (cmd_count == cmd_cap) {
-		uint32_t cap = cmd_cap ? cmd_cap * 2 : 1024;
-		draw_cmd_t *grown = realloc(cmds, cap * sizeof(*cmds));
-		if (!grown)
-			return NULL;
-		cmds = grown;
-		cmd_cap = cap;
-	}
+	uint32_t cap = cmd_cap ? cmd_cap * 2 : 1024;
+	draw_cmd_t *grown = realloc(cmds, cap * sizeof(*cmds));
+	if (!grown)
+		return NULL;
+	cmds = grown;
+	cmd_cap = cap;
+	return &cmds[cmd_count++];
+}
+
+static inline draw_cmd_t *new_cmd(void)
+{
+	if (__builtin_expect(cmd_count == cmd_cap, 0))
+		return grow_cmds();
 	return &cmds[cmd_count++];
 }
 
@@ -507,51 +702,81 @@ static void emit_tilemap(int first, int count, int tilemapnum)
 	}
 	if (count <= 0 || !(c = new_cmd()))
 		return;
-	c->tilemap = 1;
-	c->code = tilemapnum;
-	c->sx = first;
-	c->sy = count;
+	c->kind = CMD_TILEMAP;
+	c->code = (uint16_t)tilemapnum;
+	c->sx = (int16_t)first;
+	c->sy = (int16_t)count;
 	c->s0 = 0;
 	/* down to the area's last line: below the screen when zoomed out */
-	c->s1 = (gfx_max_y > 0 ? gfx_max_y : 0) >> strip_shift;
+	c->s1 = (uint8_t)((gfx_max_y > 0 ? gfx_max_y : 0) >> strip_shift);
 }
 
 static void emit_tile(uint32_t code, uint32_t pal, int flipx, int flipy,
-	int sx, int sy, int scalex, int scaley, int alpha, int transparency)
+	int sx, int sy, int scalex, int scaley, int w, int h, int alpha, int transparency)
 {
 	draw_cmd_t *c;
-	int h, w, y0, y1;
+	int y0, y1;
+	uint32_t tile, cls;
 
 	if (!recording) {
 		drawgfx_zoom(code, pal, flipx, flipy, sx, sy, scalex, scaley, alpha, transparency);
 		return;
 	}
 	/* the same visibility test as drawgfx_zoom(): invisible tiles draw nothing */
-	if (!scalex || !scaley)
-		return;
-	h = (scaley * 16 + 0x8000) >> 16;
-	w = (scalex * 16 + 0x8000) >> 16;
-	if (!w || !h)
-		return;
 	y0 = sy < 0 ? 0 : sy;
 	y1 = sy + h - 1 < gfx_max_y ? sy + h - 1 : gfx_max_y;
-	if (y1 < y0 || sx + w <= 0 || sx > gfx_max_x)
+	if (y1 < y0)
 		return;
+	tile = code & (CRAM_TILES - 1);
+	cls = cram_tile_class(tile);
+	if (cls == ROW_ALL_BLANK)
+		return;
+	if (h == 16 && cls != ROW_ALL_OPAQUE) {
+		/* tighten vertical span to the tile's first and last non-blank rows:
+		   bit 2*r+1 of (cls & 0xaaaaaaaa) is 1 iff row r is non-blank */
+		uint32_t nonblank = cls & 0xaaaaaaaau;
+		if (!flipy) {
+			uint32_t r0 = (uint32_t)(y0 - sy);
+			uint32_t r1 = (uint32_t)(y1 - sy);
+			uint32_t m = nonblank & (0xffffffffu << (r0 << 1)) &
+				(0xffffffffu >> (30u - (r1 << 1)));
+			if (!m)
+				return;
+			y0 = sy + (__builtin_ctz(m) >> 1);
+			y1 = sy + ((31 - __builtin_clz(m)) >> 1);
+		} else {
+			uint32_t lo = (uint32_t)(15 - (y1 - sy));
+			uint32_t hi = (uint32_t)(15 - (y0 - sy));
+			uint32_t m = nonblank & (0xffffffffu << (lo << 1)) &
+				(0xffffffffu >> (30u - (hi << 1)));
+			if (!m)
+				return;
+			y0 = sy + 15 - ((31 - __builtin_clz(m)) >> 1);
+			y1 = sy + 15 - (__builtin_ctz(m) >> 1);
+		}
+	}
 	if (!(c = new_cmd()))
 		return;
-	c->tilemap = 0;
-	c->code = code;
-	c->pal = pal;
-	c->flipx = flipx;
-	c->flipy = flipy;
-	c->sx = sx;
-	c->sy = sy;
-	c->scalex = scalex;
-	c->scaley = scaley;
-	c->alpha = alpha;
-	c->trans = transparency;
-	c->s0 = y0 >> strip_shift;
-	c->s1 = y1 >> strip_shift;
+	c->code = (uint16_t)tile;
+	c->pal = (uint16_t)pal;
+	c->sx = (int16_t)sx;
+	c->sy = (int16_t)sy;
+	c->flags = (uint8_t)((flipx ? CMD_FLAG_FLIPX : 0) |
+		(flipy ? CMD_FLAG_FLIPY : 0) |
+		(alpha == 6 ? CMD_FLAG_ALPHA6 : 0) |
+		(transparency != TRANSPARENCY_PEN_INDEX ? CMD_FLAG_BLEND : 0));
+	c->s0 = (uint8_t)(y0 >> strip_shift);
+	c->s1 = (uint8_t)(y1 >> strip_shift);
+	if (transparency == TRANSPARENCY_PEN_INDEX && w == 16 && h == 16 &&
+	    sx >= 0 && sx + 16 <= gfx_max_x + 1) {
+		c->kind = CMD_TILE_1X1;
+		c->u.fast.palv = pal << alpha;
+		c->u.fast.cls = cls;
+	} else {
+		c->kind = CMD_TILE_ZOOM;
+		c->u.zoom.scalex = scalex;
+		c->u.zoom.scaley = scaley;
+	}
 }
 
 static void draw_sprites(void)
@@ -590,25 +815,19 @@ static void draw_sprites(void)
 		start = (start * 0x100) >> 2;
 
 		for (j = 0; j < length; j += 4) {
-			uint32_t value1 = spr32(src, start + j + 0);
-			uint32_t value2 = spr32(src, start + j + 1);
 			uint32_t value3 = spr32(src, start + j + 2);
-			uint32_t tileno = (value1 & 0xfffe0000) >> 17;
-			int flipx = (value1 & 0x00001000) >> 12;
-			int flipy = (value1 & 0x00000800) >> 11;
-			int alpha = (value1 & 0x00000400) >> 10;
-			int bpp   = (value1 & 0x00000200) >> 9;
-			int pal   = (value1 & 0x000001ff);
-			int xpos2 = (value2 & 0x03ff0000) >> 16;
-			int ypos2 = (value2 & 0x000003ff) >> 0;
-			int ysizedraw2 = ((value3 & 0x7f000000) >> 24) + 1;
-			int xsizedraw2 = ((value3 & 0x007f0000) >> 16) + 1;
 			int ysize2 = ((value3 & 0x0000000c) >> 2);
-			int xsize2 = ((value3 & 0x00000003) >> 0);
-			int xx, yy;
+			int xsize2;
+			uint32_t value2;
+			int ypos2, ysizedraw2;
 
 			if (ysize2 == 0)
 				continue;
+
+			value2 = spr32(src, start + j + 1);
+			ypos2 = (value2 & 0x000003ff) >> 0;
+			ysizedraw2 = ((value3 & 0x7f000000) >> 24) + 1;
+			xsize2 = ((value3 & 0x00000003) >> 0);
 
 			if (xsize2 == 0) {
 				int tilemapnum = ((value3 & 0x00000030) >> 4);
@@ -617,25 +836,37 @@ static void draw_sprites(void)
 				emit_tilemap((-(ypos2 + gscrolly) - 19) & 0x3ff, ysizedraw2 + 1,
 					tilemapnum);
 			} else {
-				uint32_t xinc, yinc, xscale, yscale;
-				int actualpal, color_granularity, trans, count;
+				uint32_t value1 = spr32(src, start + j + 0);
+				uint32_t tileno = (value1 & 0xfffe0000) >> 17;
+				int flipx = ((value1 & 0x00001000) >> 12) ^ global_xflip;
+				int flipy = ((value1 & 0x00000800) >> 11) ^ global_yflip;
+				int alpha = (value1 & 0x00000400) >> 10;
+				int bpp   = (value1 & 0x00000200) >> 9;
+				int pal   = (value1 & 0x000001ff);
+				int xpos2 = (value2 & 0x03ff0000) >> 16;
+				int xsizedraw2 = ((value3 & 0x007f0000) >> 16) + 1;
+				uint32_t xinc, yinc, xscale, yscale, xacc;
+				int actualpal, color_granularity, trans, count, w, h;
+				int base_x, base_y, xx, yy;
 
 				/* sizes are powers of two: divide by shifting */
 				xinc = (uint32_t)(xsizedraw2 << 16) >> tilesshift[xsize2];
 				yinc = (uint32_t)(ysizedraw2 << 16) >> tilesshift[ysize2];
 				ysize2 = tilestable[ysize2];
 				xsize2 = tilestable[xsize2];
-				xscale = xinc / 16;
-				yscale = yinc / 16;
+				xscale = xinc >> 4;
+				yscale = yinc >> 4;
 				/* round up to avoid holes between tiles */
 				if (xscale & 0xffff) xscale += (1 << 16) / 16;
 				if (yscale & 0xffff) yscale += (1 << 16) / 16;
 
+				w = (int)((xscale * 16 + 0x8000) >> 16);
+				h = (int)((yscale * 16 + 0x8000) >> 16);
+				if (!xscale || !yscale || !w || !h)
+					continue;
+
 				xsize2 -= 1;
 				ysize2 -= 1;
-
-				flipx ^= global_xflip;
-				flipy ^= global_yflip;
 
 				if (!flipx) xpos2 += (xsizedraw2 / 2);
 				else xpos2 -= (xsizedraw2 / 2);
@@ -648,30 +879,27 @@ static void draw_sprites(void)
 				color_granularity = ((whichbpp ? global_bpp : bpp) ? 6 : 8);
 				trans = (global_alpha || alpha) ? TRANSPARENCY_PEN_INDEX_BLEND : TRANSPARENCY_PEN_INDEX;
 
+				base_x = xpos + xpos2 + gscrollx + 1;
+				base_y = 0x3ee - (ypos + ypos2 + gscrolly);
 				count = 0;
-				for (xx = 0; xx < xsize2 + 1; xx++) {
-					int current_xpos;
+				xacc = 0;
+				for (xx = 0; xx <= xsize2; xx++, xacc += xinc) {
+					int current_xpos = (!flipx ? base_x + (int)(xacc >> 16) : base_x - (int)(xacc >> 16));
+					uint32_t yacc;
 
-					if (!flipx) current_xpos = (xpos + xpos2 + ((xx * xinc) >> 16));
-					else current_xpos = (xpos + xpos2 - ((xx * xinc) >> 16));
-					current_xpos += gscrollx;
-					current_xpos += 1;
-					current_xpos &= 0x3ff;
-					if (current_xpos & 0x200) current_xpos -= 0x400;
+					current_xpos = ((current_xpos & 0x3ff) ^ 0x200) - 0x200;
+					if (current_xpos + w <= 0 || current_xpos > gfx_max_x) {
+						count += ysize2 + 1;
+						continue;
+					}
 
-					for (yy = 0; yy < ysize2 + 1; yy++) {
-						int current_ypos;
+					yacc = 0;
+					for (yy = 0; yy <= ysize2; yy++, yacc += yinc) {
+						int current_ypos = (flipy ? base_y - (int)(yacc >> 16) : base_y + (int)(yacc >> 16));
 
-						if (flipy) current_ypos = (ypos + ypos2 + ((yy * yinc) >> 16));
-						else current_ypos = (ypos + ypos2 - ((yy * yinc) >> 16));
-						current_ypos += gscrolly;
-						current_ypos = 0x3ff - current_ypos;
-						current_ypos -= 17;
-						current_ypos &= 0x3ff;
-						if (current_ypos & 0x200) current_ypos -= 0x400;
-
+						current_ypos = ((current_ypos & 0x3ff) ^ 0x200) - 0x200;
 						emit_tile(tileno + count, actualpal, flipx, flipy,
-							current_xpos, current_ypos, xscale, yscale,
+							current_xpos, current_ypos, xscale, yscale, w, h,
 							color_granularity, trans);
 						count++;
 					}
@@ -721,16 +949,20 @@ static void draw_ss_layer(uint16_t *out, int pitch)
 /* the cells draw_ss_layer() would draw this frame, for the strips (the
    tiles' blank state worked out here, on the main CPU, as drawgfx_ss()
    does); 0 if there are more than TEXT_CELLS_MAX */
-static int text_record(void)
+static CPS3_NOINLINE int text_record(void)
 {
+	const uint8_t *ss = cps3.ss;
+	uint8_t *state = cps3_ss_tile_state;
+	uint32_t pal_base = (uint32_t)cps3.ss_pal_base << 5;
 	int bank = (cps3.ss_bank_base & 0x01000000) ? 0x0000 : 0x0800;
+	int width = gfx_width, height = gfx_height;
 	int prev_rowscroll = 0, line;
 	uint32_t n = 0;
 
 	for (line = 0; line < TEXT_ROWS * 8; line++) {
 		int y = line / 8;
 		int count = (y * 64) + bank;
-		int rowscroll = be16_rd32(cps3.ss, ((((line - 1) & 0x1ff) + 0x4000 / 4) * 4)) >> 16;
+		int rowscroll = (int)(be16_rd32(ss, ((((line - 1) & 0x1ff) + 0x4000 / 4) * 4)) >> 16);
 		int x, x_last;
 
 		if ((line & 7) == 0)
@@ -738,45 +970,125 @@ static int text_record(void)
 		if (rowscroll == prev_rowscroll && (y * 8 != line))
 			continue;
 		prev_rowscroll = rowscroll;
-		if (y * 8 > gfx_height - 8)
+		if (y * 8 > height - 8)
 			continue;
 
-		x_last = (rowscroll + gfx_width - 8) >> 3;
+		x_last = (rowscroll + width - 8) >> 3;
 		if (x_last > 63)
 			x_last = 63;
 		for (x = (rowscroll + 7) >> 3; x <= x_last; x++) {
-			uint32_t data = be16_rd32(cps3.ss, ((count + x) * 4) & (CPS3_SS_SIZE - 1));
-			uint32_t tile = (data >> 16) & 0x1ff, code = tile + 0x200;
-			int sx = (x * 8) - rowscroll;
+			const uint16_t *cell = (const uint16_t *)(ss +
+				(((count + x) * 4) & (CPS3_SS_SIZE - 1)));
+			uint32_t tile = cell[0] & 0x1ff, code = tile + 0x200;
+			int sx;
+			uint32_t lo;
 			text_cell_t *c;
 
-			if (tile == 0 || cps3_ss_tile_state[code] == 1)
+			if (tile == 0 || state[code] == 1)
 				continue;
-			if (sx > gfx_width - 8 || sx < 0)
-				continue;
-			if (cps3_ss_tile_state[code] == 0) {
-				const uint8_t *src = cps3.ss + code * 64;
+			if (state[code] == 0) {
+				const uint8_t *src = ss + code * 64;
 				uint32_t any = 0;
 				int i;
 
 				for (i = 0; i < 64; i += 8)
 					any |= src[i + MEM_BE2(1)] | src[i + MEM_BE2(3)] |
 						src[i + MEM_BE2(5)] | src[i + MEM_BE2(7)];
-				cps3_ss_tile_state[code] = any ? 2 : 1;
+				state[code] = any ? 2 : 1;
 				if (!any)
 					continue;
 			}
 			if (n == TEXT_CELLS_MAX)
 				return 0;
+			sx = (x * 8) - rowscroll;
+			lo = cell[1];
 			c = &text_cells[n++];
 			c->x = (int16_t)sx;
 			c->code = (uint16_t)code;
-			c->pal = (uint16_t)((((data & 0x003f) >> 1) + (cps3.ss_pal_base << 5)) & 0x1fff);
-			c->flip = (uint16_t)(((data & 0x0080) ? 1 : 0) | ((data & 0x0040) ? 2 : 0));
+			c->pal = (uint16_t)((((lo & 0x003f) >> 1) + pal_base) & 0x1fff);
+			c->flip = (uint16_t)(((lo & 0x0080) ? 1 : 0) | ((lo & 0x0040) ? 2 : 0));
 		}
 	}
 	text_row_start[TEXT_ROWS] = (uint16_t)n;
 	return 1;
+}
+
+/* In widescreen (w = 496, pitch = 512), round the cache-24 pre-allocate
+   width up to the end of the final 64-byte line (32 pixels) so the last 16
+   pixels do not trigger a RAM read-allocate on every scanline. */
+static inline int new_line_width(int w, int pitch)
+{
+	int aligned = (w + 31) & ~31;
+	return pitch >= aligned ? aligned : w;
+}
+
+/* Pack two 16-bit RGB pixels into one LE 32-bit word (single Allegrex `ins`
+   instruction on PSP instead of `sll` + `or`). */
+static inline uint32_t pack_u16_pair(uint32_t lo, uint32_t hi)
+{
+#ifdef __PSP__
+	__asm__("ins %0, %1, 16, 16" : "+r"(lo) : "r"(hi));
+	return lo;
+#else
+	return lo | (hi << 16);
+#endif
+}
+
+/* Resolve one 1:1 scanline from 32-bit palette indices to 16-bit RGB.
+   Branchless 4-pixel unrolled loop with 32-bit packed writes: Allegrex has no
+   dynamic branch predictor, so data-dependent run skips cost more in branch
+   stalls and I-cache than they save in pal_conv[] hits. */
+static CPS3_LEAF_ATTR void resolve_row_1x1(uint16_t *restrict dst,
+	const uint32_t *restrict row, const uint16_t *restrict conv, int w)
+{
+	int x = 0;
+
+#if CPU_IS_LE
+	if (((uintptr_t)dst & 3) == 0) {
+		uint32_t *d32 = (uint32_t *)dst;
+		for (; x + 3 < w; x += 4, d32 += 2) {
+			uint32_t c0 = conv[row[x]];
+			uint32_t c1 = conv[row[x + 1]];
+			uint32_t c2 = conv[row[x + 2]];
+			uint32_t c3 = conv[row[x + 3]];
+			d32[0] = pack_u16_pair(c0, c1);
+			d32[1] = pack_u16_pair(c2, c3);
+		}
+		for (; x + 1 < w; x += 2, d32++) {
+			uint32_t c0 = conv[row[x]];
+			uint32_t c1 = conv[row[x + 1]];
+			*d32 = pack_u16_pair(c0, c1);
+		}
+	}
+#endif
+	for (; x < w; x++)
+		dst[x] = conv[row[x]];
+}
+
+/* Resolve one stretched scanline (fsz != 0x10000) with branchless 32-bit
+   packed writes. Kept out of .text.cps3_strip so 1:1 frames don't pay I-cache
+   sets for it. */
+static CPS3_COLD_LEAF_ATTR void resolve_row_zoom(uint16_t *restrict dst,
+	const uint32_t *restrict row, const uint16_t *restrict conv, int w, uint32_t fsz)
+{
+	uint32_t sx = 0;
+	int x = 0;
+
+#if CPU_IS_LE
+	if (((uintptr_t)dst & 3) == 0) {
+		uint32_t *d32 = (uint32_t *)dst;
+		for (; x + 1 < w; x += 2, d32++) {
+			uint32_t c0 = conv[row[sx >> 16]];
+			uint32_t c1;
+			sx += fsz;
+			c1 = conv[row[sx >> 16]];
+			sx += fsz;
+			*d32 = pack_u16_pair(c0, c1);
+		}
+	}
+#endif
+	for (; x < w; x++, sx += fsz)
+		dst[x] = conv[row[sx >> 16]];
 }
 
 /* resolve palette indices of lines y0..y1 (1:1) and clear them while they
@@ -787,16 +1099,15 @@ static int text_record(void)
 static void resolve_lines(uint16_t *out, int pitch, int y0, int y1)
 {
 	const uint16_t *conv = cps3.pal_conv;
-	int y, x;
+	int nw = new_line_width(gfx_width, pitch);
+	int y;
 
 	for (y = y0; y <= y1; y++) {
 		uint32_t *row = DEST_ROW(y);
-		uint16_t *dst = out + y * pitch;
-		cps3_lines_new(dst, dst + gfx_width);
-		for (x = 0; x < gfx_width; x++) {
-			dst[x] = conv[row[x]];
-			row[x] = 0;
-		}
+		uint16_t *dst = out + (size_t)y * pitch;
+		cps3_lines_new(dst, dst + nw);
+		resolve_row_1x1(dst, row, conv, gfx_width);
+		memset(row, 0, (size_t)gfx_width * sizeof(uint32_t));
 	}
 }
 
@@ -841,15 +1152,15 @@ static size_t strip_span(void)
 		~(size_t)(CPS3_CACHE_LINE - 1);
 }
 
-static void strip_clear_at(uint32_t *buf, int rows)
+static CPS3_STRIP_CODE void strip_clear_at(uint32_t *buf, int rows)
 {
 	size_t bytes = strip_span();
+	size_t pitch_bytes = (size_t)strip_pitch * sizeof(uint32_t);
+	uint8_t *line = (uint8_t *)(buf - 16);
 	int r;
 
-	for (r = 0; r < rows; r++) {
-		uint8_t *line = (uint8_t *)(buf - 16 + (size_t)r * strip_pitch);
+	for (r = 0; r < rows; r++, line += pitch_bytes)
 		cps3_lines_zero(line, line + bytes);
-	}
 }
 
 static void strip_clear(int rows)
@@ -874,7 +1185,8 @@ void cps3_resolve_strip(const cps3_resolve_frame_t *f, int k)
 {
 	const uint16_t *conv = f->conv;
 	const uint32_t *buf = f->buffers[k % CPS3_RESOLVE_BUFFERS];
-	int y0 = k * f->strip_rows, y1 = y0 + f->strip_rows - 1, w = f->width, y, x;
+	int y0 = k * f->strip_rows, y1 = y0 + f->strip_rows - 1, w = f->width, y;
+	int nw = new_line_width(w, f->pitch);
 
 	if (y1 > f->height - 1)
 		y1 = f->height - 1;
@@ -884,9 +1196,8 @@ void cps3_resolve_strip(const cps3_resolve_frame_t *f, int k)
 		const uint32_t *row = buf + (size_t)(y - y0) * f->row_pitch;
 		uint16_t *dst = f->out + (size_t)y * f->pitch;
 
-		cps3_lines_new(dst, dst + w);
-		for (x = 0; x < w; x++)
-			dst[x] = conv[row[x]];
+		cps3_lines_new(dst, dst + nw);
+		resolve_row_1x1(dst, row, conv, w);
 		/* in memory before the strip is reported done */
 		cps3_lines_flush_touching(dst, dst + w);
 	}
@@ -916,21 +1227,20 @@ static int zoom_first_line(int y)
 
 /* the output lines of strip y0..y1 (line y0 of the strip at buf, row_pitch
    entries a line), stretched; with 'flush' left in memory */
-static void zoom_resolve(uint16_t *out, int pitch, const uint32_t *buf, int buf_pitch,
+static __attribute__((noinline)) void zoom_resolve(uint16_t *out, int pitch, const uint32_t *buf, int buf_pitch,
 	int y0, int y1, int flush)
 {
 	const uint16_t *conv = cps3.pal_conv;
 	uint32_t fsz = zoom_fsz;
-	int r, r1 = zoom_first_line(y1 + 1), w = gfx_width, x;
+	int r, r1 = zoom_first_line(y1 + 1), w = gfx_width;
+	int nw = new_line_width(w, pitch);
 
 	for (r = zoom_first_line(y0); r < r1; r++) {
 		const uint32_t *row = buf + (size_t)((((uint32_t)r * fsz) >> 16) - y0) * buf_pitch;
 		uint16_t *dst = out + (size_t)r * pitch;
-		uint32_t sx = 0;
 
-		cps3_lines_new(dst, dst + w);
-		for (x = 0; x < w; x++, sx += fsz)
-			dst[x] = conv[row[sx >> 16]];
+		cps3_lines_new(dst, dst + nw);
+		resolve_row_zoom(dst, row, conv, w, fsz);
 		if (flush)
 			cps3_lines_flush_touching(dst, dst + w);
 	}
@@ -940,7 +1250,7 @@ static void zoom_resolve(uint16_t *out, int pitch, const uint32_t *buf, int buf_
    full-screen buffer as FBNeo's full-screen path leaves them: the area as
    drawn on its cleared background, and outside it (the tilemaps' margins)
    only the pixels drawn this frame. Drawn pixels are never 0. */
-static void zoom_copy_back(const uint32_t *buf, int buf_pitch, int y0, int y1)
+static __attribute__((noinline)) void zoom_copy_back(const uint32_t *buf, int buf_pitch, int y0, int y1)
 {
 	int a = gfx_max_x + 1, end = strip_end, y, x;
 
@@ -981,11 +1291,12 @@ static struct __attribute__((aligned(CPS3_CACHE_LINE))) split_frame {
 
 /* S, on the second processor: strip t drawn into its buffer and resolved
    into the frame, the buffer's lines dropped and the frame's in memory */
-static void worker_strip(int t)
+static CPS3_ME_CODE void worker_strip(int t)
 {
 	uint32_t *buf = resolve_frame.buffers[0];
 	const uint16_t *conv = cps3.pal_conv;
-	int y0 = t << strip_shift, y1 = y0 + STRIP_ROWS - 1, w = gfx_width, y, x;
+	int y0 = t << strip_shift, y1 = y0 + STRIP_ROWS - 1, w = gfx_width, y;
+	int nw = new_line_width(w, split.pitch);
 	uint32_t k;
 
 	if (y1 > gfx_max_y)
@@ -996,15 +1307,26 @@ static void worker_strip(int t)
 	worker.clip_y0 = y0;
 	worker.clip_y1 = y1;
 	strip_clear_at(buf, y1 - y0 + 1);
-	for (k = bucket_start[t]; k < bucket_start[t + 1]; k++) {
-		const draw_cmd_t *c = &cmds[bucket_items[k]];
-		if (c->tilemap)
-			worker_draw_tilemap(c->sx, c->sy, cps3.vreg, c->code);
-		else
-			worker_drawgfx_zoom(c->code, c->pal, c->flipx, c->flipy, c->sx, c->sy,
-				c->scalex, c->scaley, c->alpha, c->trans);
+	{
+		const uint16_t *items = bucket_items;
+		const draw_cmd_t *cmd_base = cmds;
+		uint32_t k_end = bucket_start[t + 1];
+		for (k = bucket_start[t]; k < k_end; k++) {
+			const draw_cmd_t *c = &cmd_base[items[k]];
+			if (c->kind == CMD_TILE_1X1)
+				worker_draw_tile_1x1(c);
+			else if (c->kind == CMD_TILEMAP)
+				worker_draw_tilemap(c->sx, c->sy, cps3.vreg, c->code);
+			else
+				worker_drawgfx_zoom(c->code, c->pal,
+					c->flags & CMD_FLAG_FLIPX, c->flags & CMD_FLAG_FLIPY,
+					c->sx, c->sy, c->u.zoom.scalex, c->u.zoom.scaley,
+					(c->flags & CMD_FLAG_ALPHA6) ? 6 : 8,
+					(c->flags & CMD_FLAG_BLEND) ? TRANSPARENCY_PEN_INDEX_BLEND : TRANSPARENCY_PEN_INDEX);
+		}
 	}
-	if (text_in_strips)
+	if (text_in_strips &&
+	    text_row_start[y0 >> 3] != text_row_start[(y1 >> 3) + 1])
 		worker_draw_text();
 	if (zoom_fsz != 0x10000) {
 		zoom_resolve(split.out, split.pitch, buf, strip_pitch, y0, y1, 1);
@@ -1016,15 +1338,16 @@ static void worker_strip(int t)
 		cps3_sync();
 		return;
 	}
-	for (y = y0; y <= y1; y++) {
-		const uint32_t *row = buf + (size_t)(y - y0) * strip_pitch;
-		uint16_t *dst = split.out + (size_t)y * split.pitch;
-
-		cps3_lines_new(dst, dst + w);
-		for (x = 0; x < w; x++)
-			dst[x] = conv[row[x]];
-		cps3_lines_flush_touching(dst, dst + w);
-		cps3_lines_drop((void *)(row - 16), (void *)(row + strip_end));
+	{
+		const uint32_t *row = buf;
+		uint16_t *dst = split.out + (size_t)y0 * split.pitch;
+		int spitch = strip_pitch, opitch = split.pitch, se = strip_end;
+		for (y = y0; y <= y1; y++, row += spitch, dst += opitch) {
+			cps3_lines_new(dst, dst + nw);
+			resolve_row_1x1(dst, row, conv, w);
+			cps3_lines_flush_touching(dst, dst + w);
+			cps3_lines_drop((void *)(row - 16), (void *)(row + se));
+		}
 	}
 	cps3_sync();
 }
@@ -1038,7 +1361,7 @@ static void worker_strip(int t)
    processor gives way (bottom back to t + 1) and the main CPU, which sees
    bottom at t or below, waits until the second processor has either given
    way or committed to the strip. */
-void cps3_split_work(const cps3_split_view_t *v)
+CPS3_ME_CODE void cps3_split_work(const cps3_split_view_t *v)
 {
 	int t;
 
@@ -1063,7 +1386,7 @@ static int split_gone;
 
 /* on the main CPU: 1 if strip t is its own, 0 if the second processor's
    (then so are the strips below it) */
-static int split_claim(int t)
+static CPS3_STRIP_CODE int split_claim(int t)
 {
 	const cps3_split_view_t *v = &split_main;
 	int first = 1;
@@ -1267,51 +1590,73 @@ int cps3_set_worker(const cps3_worker_t *r)
 	return 1;
 }
 
+/* zoomed strip resolve + copy-back, out of .text.cps3_strip so 1:1 frames
+   do not pay I-cache lines for it */
+static CPS3_NOINLINE void resolve_strip_zoom(uint16_t *out, int pitch, int y0, int y1)
+{
+	const uint32_t *row = DEST_ROW(y0);
+	int rpitch = row_pitch, se = strip_end, y;
+
+	zoom_resolve(out, pitch, row, rpitch, y0, y1, 0);
+	zoom_copy_back(row, rpitch, y0, y1);
+	for (y = y0; y <= y1; y++, row += rpitch)
+		cps3_lines_drop((void *)(row - 16), (void *)(row + se));
+}
+
 /* resolve palette indices of a strip's lines y0..y1 (1:1), then drop the
    lines: strip_clear() zeroes them before the next strip */
-static void resolve_strip(uint16_t *out, int pitch, int y0, int y1)
+static CPS3_STRIP_CODE void resolve_strip(uint16_t *out, int pitch, int y0, int y1)
 {
 	const uint16_t *conv = cps3.pal_conv;
-	int y, x;
+	const uint32_t *row;
+	uint16_t *dst;
+	int w = gfx_width, nw = new_line_width(w, pitch);
+	int rpitch = row_pitch, se = strip_end, y;
 
-	if (zoom_fsz != 0x10000) {
-		zoom_resolve(out, pitch, DEST_ROW(y0), row_pitch, y0, y1, 0);
-		zoom_copy_back(DEST_ROW(y0), row_pitch, y0, y1);
-		for (y = y0; y <= y1; y++) {
-			const uint32_t *row = DEST_ROW(y);
-			cps3_lines_drop((void *)(row - 16), (void *)(row + strip_end));
-		}
+	if (__builtin_expect(zoom_fsz != 0x10000, 0)) {
+		resolve_strip_zoom(out, pitch, y0, y1);
 		return;
 	}
-	for (y = y0; y <= y1; y++) {
-		const uint32_t *row = DEST_ROW(y);
-		uint16_t *dst = out + y * pitch;
-		cps3_lines_new(dst, dst + gfx_width);
-		for (x = 0; x < gfx_width; x++)
-			dst[x] = conv[row[x]];
-		cps3_lines_drop((void *)(row - 16), (void *)(row + strip_end));
+	row = DEST_ROW(y0);
+	dst = out + (size_t)y0 * pitch;
+	for (y = y0; y <= y1; y++, row += rpitch, dst += pitch) {
+		cps3_lines_new(dst, dst + nw);
+		resolve_row_1x1(dst, row, conv, w);
+		cps3_lines_drop((void *)(row - 16), (void *)(row + se));
 	}
 }
 
 /* sort the recorded commands into per-strip lists, keeping their order */
 static int bucket_commands(int strips)
 {
-	uint32_t total = 0, i;
-	int s;
+	const draw_cmd_t *cmd_base = cmds;
+	uint32_t total = 0, i, n = cmd_count;
+	int s, last_s = strips - 1;
 
-	memset(bucket_start, 0, sizeof(bucket_start));
-	for (i = 0; i < cmd_count; i++) {
-		const draw_cmd_t *c = &cmds[i];
-		for (s = c->s0; s <= c->s1 && s < strips; s++) {
-			if (c->tilemap && !tilemap_in_strip(c, s * STRIP_ROWS,
-					s * STRIP_ROWS + STRIP_ROWS - 1))
-				continue;
-			bucket_start[s + 1]++;
-			total++;
+	if (n > 0xffffu)
+		return 0;
+	memset(bucket_start, 0, (size_t)(strips + 1) * sizeof(bucket_start[0]));
+	for (i = 0; i < n; i++) {
+		const draw_cmd_t *c = &cmd_base[i];
+		int s0 = c->s0, s1 = c->s1 <= last_s ? c->s1 : last_s;
+		if (s0 > s1)
+			continue;
+		if (__builtin_expect(c->kind == CMD_TILEMAP, 0)) {
+			for (s = s0; s <= s1; s++) {
+				if (!tilemap_in_strip(c, s * STRIP_ROWS,
+						s * STRIP_ROWS + STRIP_ROWS - 1))
+					continue;
+				bucket_start[s + 1]++;
+				total++;
+			}
+		} else {
+			for (s = s0; s <= s1; s++)
+				bucket_start[s + 1]++;
+			total += (uint32_t)(s1 - s0 + 1);
 		}
 	}
 	if (total > bucket_cap) {
-		uint32_t *grown = realloc(bucket_items, total * sizeof(*bucket_items));
+		uint16_t *grown = realloc(bucket_items, total * sizeof(*bucket_items));
 		if (!grown)
 			return 0;
 		bucket_items = grown;
@@ -1321,14 +1666,23 @@ static int bucket_commands(int strips)
 		bucket_start[s + 1] += bucket_start[s];
 	{
 		uint32_t fill[MAX_STRIPS];
-		memcpy(fill, bucket_start, sizeof(fill));
-		for (i = 0; i < cmd_count; i++) {
-			const draw_cmd_t *c = &cmds[i];
-			for (s = c->s0; s <= c->s1 && s < strips; s++) {
-				if (c->tilemap && !tilemap_in_strip(c, s * STRIP_ROWS,
-						s * STRIP_ROWS + STRIP_ROWS - 1))
-					continue;
-				bucket_items[fill[s]++] = i;
+		uint16_t *items = bucket_items;
+		memcpy(fill, bucket_start, (size_t)strips * sizeof(fill[0]));
+		for (i = 0; i < n; i++) {
+			const draw_cmd_t *c = &cmd_base[i];
+			int s0 = c->s0, s1 = c->s1 <= last_s ? c->s1 : last_s;
+			if (s0 > s1)
+				continue;
+			if (__builtin_expect(c->kind == CMD_TILEMAP, 0)) {
+				for (s = s0; s <= s1; s++) {
+					if (!tilemap_in_strip(c, s * STRIP_ROWS,
+							s * STRIP_ROWS + STRIP_ROWS - 1))
+						continue;
+					items[fill[s]++] = (uint16_t)i;
+				}
+			} else {
+				for (s = s0; s <= s1; s++)
+					items[fill[s]++] = (uint16_t)i;
 			}
 		}
 	}
@@ -1336,20 +1690,27 @@ static int bucket_commands(int strips)
 }
 
 /* the main CPU: the recorded commands of strip s, into the strip set up */
-static void draw_strip(int s, uint64_t *tm)
+static CPS3_STRIP_CODE void draw_strip(int s, uint64_t *tm)
 {
-	uint32_t k;
+	const uint16_t *items = bucket_items;
+	const draw_cmd_t *cmd_base = cmds;
+	uint32_t k, k_end = bucket_start[s + 1];
 
-	for (k = bucket_start[s]; k < bucket_start[s + 1]; k++) {
-		const draw_cmd_t *c = &cmds[bucket_items[k]];
-		if (c->tilemap) {
+	for (k = bucket_start[s]; k < k_end; k++) {
+		const draw_cmd_t *c = &cmd_base[items[k]];
+		if (c->kind == CMD_TILE_1X1) {
+			draw_tile_1x1(c);
+		} else if (c->kind == CMD_TILEMAP) {
 			uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
 			draw_tilemap(c->sx, c->sy, cps3.vreg, c->code);
 			if (cps3_profile_clock)
 				*tm += cps3_profile_clock() - u0;
 		} else {
-			drawgfx_zoom(c->code, c->pal, c->flipx, c->flipy, c->sx, c->sy,
-				c->scalex, c->scaley, c->alpha, c->trans);
+			drawgfx_zoom(c->code, c->pal,
+				c->flags & CMD_FLAG_FLIPX, c->flags & CMD_FLAG_FLIPY,
+				c->sx, c->sy, c->u.zoom.scalex, c->u.zoom.scaley,
+				(c->flags & CMD_FLAG_ALPHA6) ? 6 : 8,
+				(c->flags & CMD_FLAG_BLEND) ? TRANSPARENCY_PEN_INDEX_BLEND : TRANSPARENCY_PEN_INDEX);
 		}
 	}
 	if (text_in_strips &&
@@ -1362,7 +1723,7 @@ static void draw_strip(int s, uint64_t *tm)
 }
 
 /* the main CPU's lines for strip s: clip_y0..clip_y1 */
-static void strip_lines(int s)
+static CPS3_STRIP_CODE void strip_lines(int s)
 {
 	clip_y0 = s * STRIP_ROWS;
 	clip_y1 = clip_y0 + STRIP_ROWS - 1;
@@ -1378,33 +1739,15 @@ static int split_frame_fits(const uint16_t *out, int pitch)
 		!(((uintptr_t)out | ((uintptr_t)pitch * sizeof(uint16_t))) & (CPS3_CACHE_LINE - 1));
 }
 
-/* S on the main CPU, the second processor's job posted: strips from the
-   top as A draws them until they meet the second processor's */
-static void render_split(uint16_t *out, int pitch, int strips, uint64_t *tm, uint64_t *rs)
+/* S once-per-frame completion + cold fallback, kept out of .text.cps3_strip
+   so the per-strip main-CPU working set fits in one way (< 8 KB) of I-cache. */
+static CPS3_NOINLINE void render_split_finish(uint16_t *out, int pitch, int strips,
+	int stop, uint64_t *tm, uint64_t *rs)
 {
-	int s, stop, ok, y;
-	uint64_t u0;
+	uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
+	int ok = second_cpu->split_end(second_cpu->ctx) && !split_gone;
+	int s, y;
 
-	row_base = strip_buf;
-	row_pitch = strip_pitch;
-	for (s = 0; s < strips; s++) {
-		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-		if (!split_claim(s))
-			break;
-		strip_lines(s);
-		strip_clear(clip_y1 - clip_y0 + 1);
-		if (cps3_profile_clock)
-			*rs += cps3_profile_clock() - u0;
-		draw_strip(s, tm);
-		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-		resolve_strip(out, pitch, clip_y0, clip_y1);
-		if (cps3_profile_clock)
-			*rs += cps3_profile_clock() - u0;
-	}
-	stop = s;
-
-	u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-	ok = second_cpu->split_end(second_cpu->ctx) && !split_gone;
 	if (ok) {
 		/* the main CPU's old copies of the lines the second processor
 		   wrote: the text layer is drawn over them next (and, zoomed, the
@@ -1430,9 +1773,35 @@ static void render_split(uint16_t *out, int pitch, int strips, uint64_t *tm, uin
 	cps3_profile.split_strips += (uint32_t)strips;
 }
 
+/* S on the main CPU, the second processor's job posted: strips from the
+   top as A draws them until they meet the second processor's */
+static CPS3_STRIP_NOINLINE void render_split(uint16_t *out, int pitch, int strips, uint64_t *tm, uint64_t *rs)
+{
+	int s;
+	uint64_t u0;
+
+	row_base = strip_buf;
+	row_pitch = strip_pitch;
+	for (s = 0; s < strips; s++) {
+		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
+		if (!split_claim(s))
+			break;
+		strip_lines(s);
+		strip_clear(clip_y1 - clip_y0 + 1);
+		if (cps3_profile_clock)
+			*rs += cps3_profile_clock() - u0;
+		draw_strip(s, tm);
+		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
+		resolve_strip(out, pitch, clip_y0, clip_y1);
+		if (cps3_profile_clock)
+			*rs += cps3_profile_clock() - u0;
+	}
+	render_split_finish(out, pitch, strips, s, tm, rs);
+}
+
 /* the tilemaps' line below a zoomed frame's area, which FBNeo's
    full-screen path draws into its buffer (the strips stop at the area) */
-static void zoom_line_below(uint64_t *tm)
+static __attribute__((noinline)) void zoom_line_below(uint64_t *tm)
 {
 	int y = gfx_max_y + 1;
 	uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
@@ -1444,14 +1813,14 @@ static void zoom_line_below(uint64_t *tm)
 	clip_y0 = clip_y1 = y;
 	for (i = 0; i < cmd_count; i++) {
 		const draw_cmd_t *c = &cmds[i];
-		if (c->tilemap && tilemap_in_strip(c, y, y))
+		if (c->kind == CMD_TILEMAP && tilemap_in_strip(c, y, y))
 			draw_tilemap(c->sx, c->sy, cps3.vreg, c->code);
 	}
 	if (cps3_profile_clock)
 		*tm += cps3_profile_clock() - u0;
 }
 
-static void render_strips(uint16_t *out, int pitch)
+static int render_strips(uint16_t *out, int pitch)
 {
 	int strips = (gfx_max_y + STRIP_ROWS) >> strip_shift, s, offload;
 	int zoomed = zoom_fsz != 0x10000;
@@ -1459,6 +1828,13 @@ static void render_strips(uint16_t *out, int pitch)
 
 	if (cps3_profile_clock)
 		t0 = cps3_profile_clock();
+	cmd_count = 0;
+	recording = 1;
+	draw_sprites();
+	recording = 0;
+	if (cmd_count > 0xffffu)
+		return 0;
+
 	if (zoomed) {
 		/* the full-screen buffer as FBNeo's path would find it: after 1:1
 		   frames, lines 0..223 of their width zeroed by their resolve */
@@ -1466,8 +1842,10 @@ static void render_strips(uint16_t *out, int pitch)
 		int y;
 
 		if (strip_frames_width) {
-			for (y = 0; y < 224; y++)
-				memset(screen + y * SCREEN_PITCH, 0, strip_frames_width * sizeof(uint32_t));
+			for (y = 0; y < 224; y++) {
+				uint32_t *row = screen + (size_t)y * SCREEN_PITCH;
+				cps3_lines_zero(row, row + strip_frames_width);
+			}
 			strip_frames_width = 0;
 		}
 		if (cps3_profile_clock) {
@@ -1478,10 +1856,6 @@ static void render_strips(uint16_t *out, int pitch)
 		cps3_profile.zoom_strip_frames++;
 	}
 
-	cmd_count = 0;
-	recording = 1;
-	draw_sprites();
-	recording = 0;
 	if (!bucket_commands(strips)) {
 		cmd_count = 0;
 		memset(bucket_start, 0, sizeof(bucket_start));
@@ -1541,7 +1915,7 @@ static void render_strips(uint16_t *out, int pitch)
 	}
 
 	strip_mode = 1;
-	row_base = strip_buf;
+	row_base = offload ? resolve_frame.buffers[0] : strip_buf;
 	row_pitch = strip_pitch;
 	for (s = 0; s < strips; s++) {
 		strip_lines(s);
@@ -1609,13 +1983,14 @@ drawn:
 		cps3_profile.text_us += text_strip_us;
 		cps3_profile.sprite_us += (t1 - t0) - tm - rs - text_strip_us;
 	}
+	return 1;
 }
 
 int cps3_render(uint16_t *out, int pitch, int *width, int *height)
 {
 	uint32_t fullscreenzoom = cps3_vreg32(cps3.vreg, 6 * 4 + 3) & 0xff;
 	uint32_t widecheck = cps3_vreg32(cps3.vreg, 6 * 4 + 1);
-	uint32_t fsz, srcx, srcy = 0;
+	uint32_t fsz, srcy = 0;
 	int yy, rendery;
 	uint64_t t0 = 0, t1 = 0, tm0 = cps3_profile.tilemap_us;
 
@@ -1648,8 +2023,8 @@ int cps3_render(uint16_t *out, int pitch, int *width, int *height)
 	    strip_end + 16 <= STRIP_PITCH_WIDE &&
 	    ((gfx_max_y + STRIP_ROWS) >> strip_shift) <= MAX_STRIPS)
 		zoom_fsz = fsz;
-	if (zoom_fsz == fsz && strip_buf && !strips_disabled) {
-		render_strips(out, pitch);
+	if (zoom_fsz == fsz && strip_buf && !strips_disabled && render_strips(out, pitch)) {
+		/* rendered in strips */
 	} else {
 		if (fsz != 0x10000)
 			cps3_profile.zoom_full_frames++;
@@ -1667,15 +2042,20 @@ int cps3_render(uint16_t *out, int pitch, int *width, int *height)
 		   recreate that state: the zoomed resolve below also samples the
 		   line under gfx_max_y, which the clear does not cover. */
 		if (strip_frames_width) {
-			for (yy = 0; yy < 224; yy++)
-				memset(screen + yy * SCREEN_PITCH, 0, strip_frames_width * sizeof(uint32_t));
+			for (yy = 0; yy < 224; yy++) {
+				uint32_t *row = screen + (size_t)yy * SCREEN_PITCH;
+				cps3_lines_zero(row, row + strip_frames_width);
+			}
 			clean_w = strip_frames_width;
 			clean_h = 224;
 			strip_frames_width = 0;
 		}
 		if (clean_w < gfx_max_x + 1 || clean_h < gfx_max_y + 1) {
-			for (yy = 0; yy <= gfx_max_y; yy++)
-				memset(screen + yy * SCREEN_PITCH, 0, (gfx_max_x + 1) * sizeof(uint32_t));
+			for (yy = 0; yy <= gfx_max_y; yy++) {
+				uint32_t *row = screen + (size_t)yy * SCREEN_PITCH;
+				cps3_lines_new(row, row + gfx_max_x + 1);
+				memset(row, 0, (size_t)(gfx_max_x + 1) * sizeof(uint32_t));
+			}
 		}
 		clean_w = clean_h = 0;
 		if (cps3_profile_clock) {
@@ -1697,18 +2077,14 @@ int cps3_render(uint16_t *out, int pitch, int *width, int *height)
 			clean_w = gfx_width;
 			clean_h = 224;
 		} else {
+			int nw = new_line_width(gfx_width, pitch);
 			for (rendery = 0; rendery < 224; rendery++) {
 				const uint32_t *srcrow = screen + (srcy >> 16) * SCREEN_PITCH;
 				const uint16_t *conv = cps3.pal_conv;
-				uint16_t *dst = out + rendery * pitch;
-				int renderx;
+				uint16_t *dst = out + (size_t)rendery * pitch;
 
-				cps3_lines_new(dst, dst + gfx_width);
-				srcx = 0;
-				for (renderx = 0; renderx < gfx_width; renderx++) {
-					dst[renderx] = conv[srcrow[srcx >> 16]];
-					srcx += fsz;
-				}
+				cps3_lines_new(dst, dst + nw);
+				resolve_row_zoom(dst, srcrow, conv, gfx_width, fsz);
 				srcy += fsz;
 			}
 		}
