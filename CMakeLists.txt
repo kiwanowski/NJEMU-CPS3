@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.12)
-project(NJEMU_CPS3 VERSION 1.0.0 LANGUAGES C)
+project(NJEMU_CPS3 VERSION 1.0.1 LANGUAGES C)
 
 # NJEMU CPS3: a Capcom CPS-3 emulator for the Sony PSP.
 #
