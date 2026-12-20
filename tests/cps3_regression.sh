@@ -55,11 +55,16 @@ PLAY="800:1:100,806:1:0,850:1:100,856:1:0,950:1:1000,956:1:0"
 for f in $(seq 1200 40 2600); do PLAY="$PLAY,$f:0:10,$((f + 4)):0:0"; done
 # sfiii2 needs extra presses to get through its intro screens.
 PLAY_SFIII2="$PLAY,2700:0:10,2704:0:0,2800:0:10,2804:0:0,3000:0:10,3004:0:0,3300:0:10,3304:0:0"
+# New Generation loads mixed 8bpp and normal graphics around frames
+# 1662 and 1664 on this route. The default fight misses those lists.
+MIXED="800:1:100,806:1:0,825:1:100,831:1:0,959:1:1000,965:1:0,1234:0:4,1239:0:0,1250:0:1,1255:0:0"
+for f in $(seq 1286 40 2246); do MIXED="$MIXED,$f:0:10,$((f + 4)):0:0"; done
 
 expected() {
 	case "$1" in
 		sfiii_attract)    echo b9185d4e6eb22a07788becca726ddc98fd65a912cc0f87ebefa5763389c960c0 ;;
 		sfiii_play)       echo f4fe9ad29281f7e655cf85d9d52fd85d01ca89b4f2bc31e52c08d51251308877 ;;
+		sfiii_mixed)      echo 4379a1c2fd4bed48fee25c49fadeda1e767d114f208ca221df489dee2753e5fb ;;
 		sfiii2_attract)   echo dd85ff6a75897608da1d01b2c8141ac487c2cc1684d803e92018d181809c0ea6 ;;
 		sfiii2_play)      echo d54cd17379899eb843b36c62b0053477ea353c2f7d8c31f61e23aa4027e3480e ;;
 		sfiii3_attract)   echo e2b7447a3636c7039850aef9dc96037d30218b839648af7e95db66ab0b45e6d0 ;;
@@ -89,6 +94,13 @@ for g in "${GAMES[@]}"; do
 	"$HEADLESS" ${PAGING:+-P "$PAGING"} -c -f 12000 "$g" "$WORK/$g" 2>/dev/null | grep hash > "$WORK/${g}_attract.txt" &
 	"$HEADLESS" ${PAGING:+-P "$PAGING"} -c -f 6000 -p "$play" "$g" "$WORK/$g" 2>/dev/null | grep hash > "$WORK/${g}_play.txt" &
 	RUNS+=("${g}_attract" "${g}_play")
+	if [ "$g" = sfiii ]; then
+		"$HEADLESS" ${PAGING:+-P "$PAGING"} -c -f 4800 -p "$MIXED" "$g" "$WORK/$g" 2>/dev/null | grep hash > "$WORK/sfiii_mixed.txt" &
+		RUNS+=(sfiii_mixed)
+		if [ $INTERP = 1 ]; then
+			"$HEADLESS" ${PAGING:+-P "$PAGING"} -i -c -f 4800 -p "$MIXED" "$g" "$WORK/$g" 2>/dev/null | grep hash > "$WORK/sfiii_mixed_i.txt" &
+		fi
+	fi
 	if [ $INTERP = 1 ]; then
 		"$HEADLESS" ${PAGING:+-P "$PAGING"} -i -c -f 12000 "$g" "$WORK/$g" 2>/dev/null | grep hash > "$WORK/${g}_attract_i.txt" &
 		"$HEADLESS" ${PAGING:+-P "$PAGING"} -i -c -f 6000 -p "$play" "$g" "$WORK/$g" 2>/dev/null | grep hash > "$WORK/${g}_play_i.txt" &

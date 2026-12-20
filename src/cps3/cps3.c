@@ -79,6 +79,7 @@ static uint8_t prg_page_own[PRG_PAGES];   /* made real later, a block of its own
 static void *cram_alloc;
 static void *spr_alloc;
 static void *sprlist_alloc;
+static void *pal_conv_alloc;
 
 /* Direct-mapped cache of encrypted (stored) program-ROM data words for
    split code/data games (sfiii2). Avoids recomputing crypt_mask_inline()
@@ -400,6 +401,8 @@ typedef struct
 	uint32_t offs;       /* flash offset of *p */
 } user_stream_t;
 
+static void split_serve(void);
+
 static void user_stream_fill(user_stream_t *s)
 {
 	static const uint8_t zero[256];
@@ -413,8 +416,12 @@ static void user_stream_fill(user_stream_t *s)
 		s->left = cps3.user_size - s->offs;
 	} else {
 		uint32_t page = s->offs >> CPS3_FLASH_PAGE_SHIFT;
-		const uint8_t *ptr = cps3_flash_fault(page);
+		const uint8_t *ptr;
 
+		/* A mixed list can have a worker waiting for another page.
+		   Only answer after consuming the previous window. */
+		split_serve();
+		ptr = cps3_flash_fault(page);
 		cps3_flash_last_page = page;
 		cps3_flash_last_ptr = ptr;
 		s->p = ptr + (s->offs & CPS3_FLASH_PAGE_MASK);
@@ -619,12 +626,12 @@ static inline void dma_fill(uint8_t *cram, uint32_t d, uint32_t end, uint32_t v)
 	uint32_t h, k;
 
 	if (d & 1) {
-		cram[d ^ 1] = (uint8_t)v;
+		be16_wr8(cram, d, (uint8_t)v);
 		d++;
 	}
 	if (end & 1) {
 		end--;
-		cram[end ^ 1] = (uint8_t)v;
+		be16_wr8(cram, end, (uint8_t)v);
 	}
 	h = v * 0x0101u;
 	q = (uint16_t *)(cram + d);
@@ -662,11 +669,9 @@ static inline void dma_fill(uint8_t *cram, uint32_t d, uint32_t end, uint32_t v)
 
    The output is written in order and every byte of [destination,
    destination + length) is written, so the cache lines ahead of the
-   output are taken without being read (cps3_cache.h), up to 512 bytes at
+   output are taken without being read (cps3_cache.h), up to CHAR_DMA_TAKE bytes at
    a time and never the line the output is in. */
 #define CHAR_DMA_TAKE  2048
-
-static void split_serve(void);
 
 /* where a part of an entry ended (char_dma_part()) */
 typedef struct char_dma_state {
@@ -679,76 +684,109 @@ typedef struct char_dma_state {
 #define CRAM_BE2_AT(p_) (*(p_))
 #endif
 
-/* Bounded inner fast loop shared by char_dma_run() and split_run():
-   while dp < dp_lim && sp < send, d + 128 < stop and d + 128 < 0x7fffff
-   are guaranteed, eliminating per-byte take/end/CRAM-wrap/mid-pair checks.
-   Signed byte loads with pair+128 and bit-31 non-LL tags avoid seb, andi 0x7f,
-   srl 24, and cram+d additions on every 2-byte LL dictionary token. */
-#define DMA_FAST_LOOP(dict_, cram_, d_, last_, sp_, send_, fast_lim_)          \
-	do {                                                                       \
-		const uint32_t *pair_ = (dict_)->pair + 128;                           \
-		const int8_t *sp_i_ = (const int8_t *)(sp_);                           \
-		const int8_t *send_i_ = (const int8_t *)(send_);                       \
-		uint8_t *dp_ = (cram_) + (d_);                                         \
-		uint8_t *dp_lim_ = (cram_) + (fast_lim_);                              \
-		while (dp_ < dp_lim_ && sp_i_ < send_i_) {                             \
-			int32_t b_ = *sp_i_++;                                             \
-			uint32_t n_, val_, trail_ = 0xff;                                  \
-			if (__builtin_expect(b_ < 0, 1)) {                                 \
-				uint32_t p_ = pair_[b_];                                       \
-				if (__builtin_expect((int32_t)p_ >= 0, 1)) {                   \
-					if (!((uintptr_t)dp_ & 1u)) {                              \
-						*(uint16_t *)dp_ = (uint16_t)p_;                       \
-						(last_) = p_ & 0xff;                                   \
-					} else {                                                   \
-						CRAM_BE2_AT(dp_) = (uint8_t)(p_ >> 8);                 \
-						(last_) = p_ & 0xff;                                   \
-						CRAM_BE2_AT(dp_ + 1) = (uint8_t)(last_);               \
-					}                                                          \
-					dp_ += 2;                                                  \
-					continue;                                                  \
-				}                                                              \
-				{                                                              \
-					uint32_t kind_ = p_ >> 24;                                 \
-					n_ = (p_ >> 16) & 0xff;                                    \
-					if (kind_ == DMA_PAIR_LR_FUSE) {                           \
-						(last_) = (p_ >> 8) & 0xff;                            \
-						val_ = (last_);                                        \
-					} else if (kind_ == DMA_PAIR_RL) {                         \
-						val_ = (last_) & 0x3f;                                 \
-						trail_ = p_ & 0xff;                                    \
-					} else if (kind_ == DMA_PAIR_RR) {                         \
-						val_ = (last_) & 0x3f;                                 \
-					} else {                                                   \
-						(last_) = (p_ >> 8) & 0xff;                            \
-						CRAM_BE2_AT(dp_) = (uint8_t)(last_);                   \
-						dp_++;                                                 \
-						val_ = (last_) & 0x3f;                                 \
-					}                                                          \
-				}                                                              \
-			} else if (b_ & 0x40) {                                            \
-				n_ = (uint32_t)(b_ & 0x3f) + 1;                                \
-				val_ = (last_) & 0x3f;                                         \
-			} else {                                                           \
-				CRAM_BE2_AT(dp_) = (uint8_t)b_;                                \
-				(last_) = (uint32_t)b_;                                        \
-				dp_++;                                                         \
-				continue;                                                      \
-			}                                                                  \
-			{                                                                  \
-				uint32_t cur_d_ = (uint32_t)(dp_ - (cram_));                   \
-				dma_fill((cram_), cur_d_, cur_d_ + n_, val_);                  \
-			}                                                                  \
-			dp_ += n_;                                                         \
-			if (trail_ != 0xff) {                                              \
-				CRAM_BE2_AT(dp_) = (uint8_t)trail_;                            \
-				(last_) = trail_;                                              \
-				dp_++;                                                         \
-			}                                                                  \
-		}                                                                      \
-		(d_) = (uint32_t)(dp_ - (cram_));                                      \
-		(sp_) = (const uint8_t *)sp_i_;                                        \
-	} while (0)
+/* A source byte emits at least one byte and at most two runs of 64.
+   Limit the output span by the remaining input too, so one comparison
+   suffices in the inner loop. At a page end this can take another pass
+   over the bytes left, without fetching or holding a second page. */
+#define DMA_FAST_MARGIN (2 * 64 + 7)
+
+static inline __attribute__((always_inline)) void dma_fast(const dma_dict_t *dict,
+	uint8_t *cram, uint32_t *offset, uint32_t *last_byte, const uint8_t **src,
+	const uint8_t *send, uint32_t limit)
+{
+	const uint8_t *sp = *src;
+	uint8_t *dp = cram + *offset;
+	uint32_t last = *last_byte;
+
+	do {
+		uint32_t span = (uint32_t)(cram + limit - dp);
+		uint32_t available = (uint32_t)(send - sp);
+		const uint8_t *until = dp + (available < span ? available : span);
+
+		do {
+			uint32_t b = *sp++, n, val, trail = 0xff;
+
+			/* Keep the most common single case on the fall-through path. */
+			if (__builtin_expect(b < 0x40, 1)) {
+				CRAM_BE2_AT(dp) = (uint8_t)b;
+				last = b;
+				dp++;
+				continue;
+			}
+			if (b < 0x80) {
+				n = b - 0x3f;
+				val = last & 0x3f;
+			} else {
+				uint32_t p = dict->pair[b - 0x80];
+				uint32_t kind = p >> 24;
+
+				if (__builtin_expect((int32_t)p >= 0, 1)) {
+					/* Runs use only the low six bits. Extract the low
+					   byte once when returning the decoder state. */
+					last = p;
+					if (!((uintptr_t)dp & 1u)) {
+						*(uint16_t *)dp = (uint16_t)p;
+					} else {
+						/* At an odd BE16 offset the two literals land
+						   in adjacent halfwords. Both offsets are fixed. */
+						dp[CPU_IS_LE ? -1 : 0] = (uint8_t)(p >> 8);
+						dp[CPU_IS_LE ? 2 : 1] = (uint8_t)p;
+					}
+					dp += 2;
+					continue;
+				}
+				n = (p >> 16) & 0xff;
+				if (kind == DMA_PAIR_LR_FUSE) {
+					last = (p >> 8) & 0xff;
+				} else if (kind == DMA_PAIR_RL) {
+					trail = p & 0xff;
+				} else if (kind == DMA_PAIR_LR_HI) {
+					last = (p >> 8) & 0xff;
+					CRAM_BE2_AT(dp) = (uint8_t)last;
+					dp++;
+				}
+				val = last & 0x3f;
+			}
+
+			/* Most runs need only two halfword stores after an odd
+			   leading byte. Longer runs continue eight bytes at a time.
+			   Later tokens replace up to seven bytes of padding inside
+			   DMA_FAST_MARGIN. The checked tail uses exact stores. */
+			{
+				uint8_t *end = dp + n;
+				uint16_t h = (uint16_t)(val * 0x101);
+
+				if ((uintptr_t)dp & 1u) {
+					dp[CPU_IS_LE ? -1 : 0] = (uint8_t)val;
+					dp++;
+				}
+				((uint16_t *)dp)[0] = h;
+				((uint16_t *)dp)[1] = h;
+				dp += 4;
+				/* PSP GCC 15 otherwise adds a second word-store loop
+				   and tests its length and alignment on every run. */
+#if defined(__PSP__) && defined(__GNUC__) && __GNUC__ >= 15
+#pragma GCC novector
+#endif
+#pragma GCC unroll 0
+				while (dp < end) {
+					uint16_t *q = (uint16_t *)dp;
+					q[0] = h; q[1] = h; q[2] = h; q[3] = h;
+					dp += 8;
+				}
+				dp = end;
+			}
+			if (trail != 0xff) {
+				CRAM_BE2_AT(dp) = (uint8_t)trail;
+				last = trail;
+				dp++;
+			}
+		} while (dp < until);
+	} while (dp < cram + limit && sp < send);
+	*offset = (uint32_t)(dp - cram);
+	*last_byte = last & 0xff;
+	*src = sp;
+}
 
 /* the decoder from source offset soffs and output offset d (in character
    RAM) on, with 'last' the last literal byte so far: the DMA's output ends
@@ -771,7 +809,7 @@ static void char_dma_run(uint32_t soffs, uint32_t d,
 		stop = 0x800000;
 	stop_mid = part ? 0xffffffff : stop;
 	safe_stop = stop < 0x7fffff ? stop : 0x7fffff;
-	fast_stop = safe_stop > 128 ? safe_stop - 128 : 0;
+	fast_stop = safe_stop > DMA_FAST_MARGIN ? safe_stop - DMA_FAST_MARGIN : 0;
 	/* away from the end of the RAM, where process_byte() takes over */
 	take = d;
 	take_stop = end;
@@ -827,7 +865,7 @@ static void char_dma_run(uint32_t soffs, uint32_t d,
 		}
 		fast_lim = take < fast_stop ? take : fast_stop;
 		if (d < fast_lim) {
-			DMA_FAST_LOOP(dict, cram, d, last, sp, send, fast_lim);
+			dma_fast(dict, cram, &d, &last, &sp, send, fast_lim);
 			if (d >= take || sp == send)
 				continue;
 		}
@@ -882,37 +920,45 @@ static void do_char_dma(uint32_t real_source, uint32_t real_destination, uint32_
 	char_dma_from(real_source, real_destination, real_destination + real_length, 0);
 }
 
-static uint32_t process_byte8(uint8_t b, uint32_t dst_offset)
+/* In 8bpp data two equal literals turn the next byte into a count.
+   The count wraps to zero for 0xff. A run can cross the end of RAM. */
+static void alt_fill(uint8_t *cram, uint32_t d, uint32_t n, uint32_t value)
 {
-	uint32_t l = 0;
+	d &= CPS3_CRAM_SIZE - 1;
+	if (d + n > CPS3_CRAM_SIZE) {
+		dma_fill(cram, d, CPS3_CRAM_SIZE, value);
+		n -= CPS3_CRAM_SIZE - d;
+		d = 0;
+	}
+	if (n)
+		dma_fill(cram, d, d + n, value);
+}
 
-	if (cps3.lastb == cps3.lastb2) {
-		int rle = (b + 1) & 0xff, i;
-		for (i = 0; i < rle; ++i) {
-			be16_wr8(cps3.cram, dst_offset & 0x7fffff, (uint8_t)cps3.lastb);
-			dst_offset++;
-			++l;
-		}
-		cps3.lastb2 = 0xffff;
-		return l;
+static inline uint32_t alt_byte(uint8_t *cram, uint32_t d, uint32_t b,
+	uint32_t *last, uint32_t *prev)
+{
+	if (*last == *prev) {
+		uint32_t n = (b + 1) & 0xff;
+
+		alt_fill(cram, d, n, *last);
+		*prev = 0xffff;
+		return d + n;
 	}
 
-	cps3.lastb2 = cps3.lastb;
-	cps3.lastb = b;
-	be16_wr8(cps3.cram, dst_offset & 0x7fffff, b);
-	return 1;
+	*prev = *last;
+	*last = b;
+	be16_wr8(cram, d & (CPS3_CRAM_SIZE - 1), (uint8_t)b);
+	return d + 1;
 }
 
 static void do_alt_char_dma(uint32_t src_offs, uint32_t real_dest, uint32_t real_length)
 {
-	uint32_t start = real_dest;
-	uint32_t ds = real_dest;
-	const uint8_t *table = read_dma_table();
+	uint32_t d = real_dest, last = 0xfffe, prev = 0xffff;
+	const dma_dict_t *dict = read_dma_dict();
+	uint8_t *cram = cps3.cram;
 	user_stream_t src;
 
 	user_stream_init(&src, src_offs);
-	cps3.lastb = 0xfffe;
-	cps3.lastb2 = 0xffff;
 
 	for (;;) {
 		uint8_t ctrl = user_stream_next(&src);
@@ -922,19 +968,30 @@ static void do_alt_char_dma(uint32_t src_offs, uint32_t real_dest, uint32_t real
 			uint8_t p = user_stream_next(&src);
 
 			if (ctrl & 0x80) {
-				uint8_t real_byte;
-				p &= 0x7f;
-				real_byte = table[p * 2 + 0];
-				ds += process_byte8(real_byte, ds);
-				real_byte = table[p * 2 + 1];
-				ds += process_byte8(real_byte, ds);
+				uint32_t pair = dict->pair[p & 0x7f];
+				uint32_t first = (pair >> 8) & 0xff, second = pair & 0xff;
+
+				/* Neither byte is a count. Two literals in BE16 order
+				   can be written together at an even destination. */
+				if (!(d & 1) && last != prev && last != first) {
+					*(uint16_t *)(cram + (d & (CPS3_CRAM_SIZE - 1))) = (uint16_t)pair;
+					prev = first;
+					last = second;
+					d += 2;
+				} else {
+					d = alt_byte(cram, d, first, &last, &prev);
+					d = alt_byte(cram, d, second, &last, &prev);
+				}
 			} else {
-				ds += process_byte8(p, ds);
+				d = alt_byte(cram, d, p, &last, &prev);
 			}
 			ctrl <<= 1;
 
-			if ((ds - start) >= real_length)
+			if (d - real_dest >= real_length) {
+				cps3.lastb = (uint16_t)last;
+				cps3.lastb2 = (uint16_t)prev;
 				return;
+			}
 		}
 	}
 }
@@ -1019,8 +1076,8 @@ static void dma_note_done(uint32_t source, uint32_t dest, uint32_t length)
 	CPU decodes the rest, then the main CPU does what the list does for each
 	of the second processor's entries as if it had decoded it there.
 
-	- An entry's range is its destination to its length + 64 (a run ends at
-	  most 63 bytes past the length), rounded out to whole cache lines.
+	- An entry's range includes its possible last run (64 bytes, or 256
+	  for 8bpp data), rounded out to whole cache lines.
 	  Entries whose ranges meet form a group that one side decodes in the
 	  list's order; the two sides never write the same cache line.
 	- The second processor gets entries that are not already in place
@@ -1043,8 +1100,9 @@ static void dma_note_done(uint32_t source, uint32_t dest, uint32_t length)
 	  it (dma_note_done()), in the list's order among those entries. Doing
 	  that after its own entries only changes which tiles the DMA-skip
 	  bookkeeping counts as written, never character RAM.
-	- Lists with other kinds of entries, entries near the end of character
-	  RAM, or entries over the list itself are not split.
+	- The main CPU keeps groups containing 8bpp entries. Lists with other
+	  kinds of entries, entries near the end of character RAM or entries
+	  over the list itself are not split.
 ******************************************************************************/
 
 /* a list's bytes to decode (twice this), and the second processor's
@@ -1057,6 +1115,7 @@ static void dma_note_done(uint32_t source, uint32_t dest, uint32_t length)
 #define SPLIT_PAGES      256
 #define SPLIT_LIST_MAX   (0x1000 / 3 + 1)
 #define SPLIT_RUN_OVER   64       /* a run ends less than this past the length */
+#define SPLIT_ALT_OVER   256      /* 8bpp pair: at most one count and one literal */
 #define SPLIT_ASKS       64       /* pages the second processor may ask for per list */
 
 /* the words the job and the main CPU talk through (cps3_worker_t) */
@@ -1119,6 +1178,7 @@ typedef struct split_item {
 	uint16_t index;       /* in the list */
 	uint16_t group;
 	uint8_t decode;       /* not already in place */
+	uint8_t alt;          /* 8bpp: main CPU only */
 } split_item_t;
 static split_item_t split_items[SPLIT_LIST_MAX];
 static uint16_t split_order[SPLIT_LIST_MAX];
@@ -1224,7 +1284,7 @@ static int split_run(const struct split_job *j, volatile uint32_t *w, const spli
 	const uint8_t *table = t->table, *sp = NULL, *send = NULL;
 	uint32_t d = *pd, soffs = *psrc, last = *plast;
 	uint32_t take = take_stop > d ? d : 0xffffffff, stop_mid = part ? 0xffffffff : stop;
-	uint32_t fast_stop = stop > 128 ? stop - 128 : 0;
+	uint32_t fast_stop = stop > DMA_FAST_MARGIN ? stop - DMA_FAST_MARGIN : 0;
 	int ok = 1;
 
 #define SPLIT_EMIT(byte, lim)                                                  \
@@ -1266,7 +1326,7 @@ static int split_run(const struct split_job *j, volatile uint32_t *w, const spli
 		}
 		fast_lim = take < fast_stop ? take : fast_stop;
 		if (d < fast_lim) {
-			DMA_FAST_LOOP(t, cram, d, last, sp, send, fast_lim);
+			dma_fast(t, cram, &d, &last, &sp, send, fast_lim);
 			if (d >= take || sp == send)
 				continue;
 		}
@@ -1306,29 +1366,40 @@ static int split_skim(const struct split_job *j, volatile uint32_t *w, const spl
 	uint32_t *pd, uint32_t *psrc, uint32_t *plast)
 {
 	const uint16_t *skim = j->tables[e->table].skim;
-	const uint8_t *sp = NULL, *send = NULL;
+	const uint8_t *sp, *send;
 	uint32_t d = e->dest, target = e->dest + e->skip, soffs = e->src, last = 0;
 
-	for (;;) {
-		if (sp == send) {
-			sp = split_window(j, w, e, soffs, &send);
-			if (!sp)
-				return 0;
-			soffs += (uint32_t)(send - sp);
+	while (d < target) {
+		const uint8_t *first, *p;
+
+		sp = split_window(j, w, e, soffs, &send);
+		if (!sp)
+			return 0;
+		first = sp;
+		/* Lengths are independent of the last literal. Each input byte
+		   emits at most 128 bytes, so only the fourth can reach the
+		   split point here. Never read beyond the held page. */
+		while (send - sp >= 4 && d + 3 * 128 < target) {
+			d += (skim[sp[0]] & 0xff) + (skim[sp[1]] & 0xff) +
+			     (skim[sp[2]] & 0xff) + (skim[sp[3]] & 0xff);
+			sp += 4;
 		}
-		while (sp < send) {
-			uint32_t s = skim[*sp++];
-			uint32_t nl = s >> 8;
-			d += s & 0xff;
-			if (nl != 0xff)
+		while (sp < send && d < target)
+			d += skim[*sp++] & 0xff;
+		soffs += (uint32_t)(sp - first);
+		/* Only the last literal in this window matters. A window of
+		   runs inherits the previous window's value. */
+		for (p = sp; p > first; ) {
+			uint32_t nl = skim[*--p] >> 8;
+
+			if (nl != 0xff) {
 				last = nl;
-			if (d >= target)
-				goto done;
+				break;
+			}
 		}
 	}
-done:
 	*pd = d;
-	*psrc = soffs - (uint32_t)(send - sp);
+	*psrc = soffs;
 	*plast = last;
 	return 1;
 }
@@ -1451,28 +1522,35 @@ static int split_plan(uint32_t address)
 		uint32_t dat3 = be16_rd32(cps3.cram, ((i + 2 + address) * 4) & 0x7fffff);
 		uint32_t src = (dat3 << 1) - 0x400000, dest = dat2 << 3;
 		uint32_t len = (((dat1 & 0x001fffff) + 1) << 3);
+		uint32_t type = dat1 & 0x00e00000, over;
 		split_item_t *it;
 
 		split_side[i / 3] = 0;
 		if (dat1 == 0x01000000)
 			break;
-		if ((dat1 & 0x00e00000) == 0x00800000) {
+		if (type == 0x00800000) {
 			table = src;
 			continue;
 		}
 		/* only lists of compressed DMAs well inside character RAM */
-		if ((dat1 & 0x00e00000) != 0x00400000 || dest + len + SPLIT_RUN_OVER > 0x7fff00)
+		if (type != 0x00400000 && type != 0x00600000)
+			return 0;
+		over = type == 0x00600000 ? SPLIT_ALT_OVER : SPLIT_RUN_OVER;
+		if (dest >= 0x7fff00 || len + over > 0x7fff00 - dest)
 			return 0;
 		it = &split_items[n];
+		it->alt = type == 0x00600000;
 		it->src = src;
 		it->dest = dest;
 		it->len = len;
 		it->table = table;
 		it->lo = dest & ~(uint32_t)(CPS3_CACHE_LINE - 1);
-		it->hi = (dest + len + SPLIT_RUN_OVER + CPS3_CACHE_LINE - 1) & ~(uint32_t)(CPS3_CACHE_LINE - 1);
+		it->hi = (dest + len + over + CPS3_CACHE_LINE - 1) & ~(uint32_t)(CPS3_CACHE_LINE - 1);
 		it->index = (uint16_t)(i / 3);
-		/* checked with the dictionary the entry will have */
-		{
+		/* Only the normal decoder has a repeat cache. */
+		if (it->alt) {
+			it->decode = 1;
+		} else {
 			uint32_t was = cps3.chardma_table_address;
 
 			cps3.chardma_table_address = table;
@@ -1520,7 +1598,7 @@ static int split_plan(uint32_t address)
 			/* what is in place stays with the main CPU, as does what
 			   starts past the flash (the second processor stops where the
 			   flash ends, split_window(), and the main CPU goes on) */
-			if (!it->decode || it->src >= cps3.user_size)
+			if (it->alt || !it->decode || it->src >= cps3.user_size)
 				group_ok[groups - 1] = 0;
 		}
 	}
@@ -1563,9 +1641,8 @@ static int split_plan(uint32_t address)
 	   shared, the main CPU decoding its start and the second processor the
 	   rest, which first reads the start's source without output
 	   (split_skim(), at about a quarter of the cost of decoding it). With s
-	   bytes to the main CPU and ME at 3/5 effective throughput,
-	   3*(main - len + s) = 5*(me + len - s + s/4) gives
-	   s = (5*me + 8*len - 3*main) * 4 / 27. The group's other entries must
+	   bytes to the main CPU, balance the two estimates including the
+	   worker's scan of the prefix. The group's other entries must
 	   end before the second processor's lines (s grows to that); as they
 	   come earlier in the list, doing its bookkeeping after them keeps the
 	   list's order. */
@@ -1585,7 +1662,14 @@ static int split_plan(uint32_t address)
 					if (k != x && split_items[k].group == g && split_items[k].hi > reach)
 						reach = split_items[k].hi;
 			len = split_items[x].len;
-			skip = ((int64_t)me_load * 5 + 8 * len - (int64_t)main_load * 3) * 4 / 27;
+			/* With pages resident the main CPU rarely waited for the
+			   large shared jobs. Estimate ME throughput at 9/10 for
+			   these, retaining 3/5 for short jobs with more overhead.
+			   r*(main - len + skip) = me + len - skip + skip/4. */
+			if (len >= 256 * 1024)
+				skip = ((int64_t)me_load * 10 + 19 * len - (int64_t)main_load * 9) * 2 / 33;
+			else
+				skip = ((int64_t)me_load * 5 + 8 * len - (int64_t)main_load * 3) * 4 / 27;
 			if (skip > len - SPLIT_MIN)
 				skip = len - SPLIT_MIN;
 			if (skip < SPLIT_MIN)
@@ -1874,6 +1958,7 @@ static void do_uncomp_char_dma(uint32_t real_source, uint32_t real_destination, 
 static void process_character_dma(uint32_t address)
 {
 	int i, split = split_plan(address), last_worker = 0;
+	uint32_t alt = 0;
 	uint8_t main_last = cps3.last_normal_byte;
 
 	for (i = 0; i < 0x1000; i += 3) {
@@ -1921,9 +2006,10 @@ static void process_character_dma(uint32_t address)
 			break;
 		case 0x00600000:
 			/* 8bpp DMA decompression (SFIII NG Sean's stage) */
+			alt += real_length;
 			cps3_profile.chardma_decoded += real_length;
 			do_alt_char_dma(real_source, real_destination, real_length);
-			/* RLE runs may end up to ~512 bytes past the length */
+			/* Include the last pair's possible extra output. */
 			cps3_cram_invalidate(real_destination, real_length + 0x400);
 			cps3_stats.char_dma_bytes += real_length;
 			cps3_set_irq(CPS3_IRQ_DMA, 1);
@@ -1939,8 +2025,14 @@ static void process_character_dma(uint32_t address)
 			break;
 		}
 	}
-	if (split)
+	cps3_profile.chardma_alt += alt;
+	if (split) {
+		/* split_finish accounts for the bytes actually completed by the worker. */
+		uint32_t before = cps3_profile.chardma_worker;
 		split_finish(last_worker, main_last);
+		if (alt)
+			cps3_profile.chardma_mixed_worker += cps3_profile.chardma_worker - before;
+	}
 }
 
 /******************************************************************************
@@ -3088,10 +3180,45 @@ uint32_t cps3_drc_list_load(const char *path, const char *set, uint32_t *pcs, ui
 		return 0;
 	}
 	for (i = 0; i < count; i++)
-		if (!drc_get32(f, &pcs[i]))
+		if (!drc_get32(f, &pcs[i]) || !drc_code_is_rom(pcs[i]))
 			break;
 	fclose(f);
 	return i == count ? count : 0;
+}
+
+/* Older builds could save the previous game's PCs under the next game's
+   name after a failed load. Even after playing, those PCs stay at the
+   front of the list. Compare boot addresses, ignoring ordering. The
+   three SFIII seeds share only 18 of their first 128 addresses. */
+uint32_t cps3_drc_list_seed(const char *path, const char *set, uint32_t *pcs,
+	uint32_t max, uint32_t loaded)
+{
+	enum { BOOT = 128 };
+	uint32_t *seed, n, i, j, matches = 0;
+
+	if (!loaded)
+		return cps3_drc_list_load(path, set, pcs, max);
+	if (loaded < BOOT || max < BOOT || max > DRC_LIST_MAX)
+		return 0;
+	/* A missing or incomplete seed must leave the personal list intact. */
+	seed = malloc(max * sizeof(*seed));
+	if (!seed)
+		return 0;
+	n = cps3_drc_list_load(path, set, seed, max);
+	if (n >= BOOT) {
+		for (i = 0; i < BOOT; i++)
+			for (j = 0; j < BOOT; j++)
+				if (pcs[i] == seed[j]) {
+					matches++;
+					break;
+				}
+	}
+	if (n >= BOOT && matches < BOOT / 4)
+		memcpy(pcs, seed, n * sizeof(*pcs));
+	else
+		n = 0;
+	free(seed);
+	return n;
 }
 
 int cps3_drc_list_save(const char *path, const char *set)
@@ -3099,8 +3226,11 @@ int cps3_drc_list_save(const char *path, const char *set)
 	char name[16];
 	uint32_t i;
 	int ok;
-	FILE *f = fopen(path, "wb");
+	FILE *f;
 
+	if (!drc_list_count || !cps3.game || strcmp(set, cps3.game->name))
+		return 0;
+	f = fopen(path, "wb");
 	if (!f)
 		return 0;
 	memset(name, 0, sizeof(name));
@@ -3228,7 +3358,11 @@ int cps3_init(const cps3_game_t *game, const cps3_config_t *config)
 		~(uintptr_t)(CPS3_CACHE_LINE - 1)) : NULL;
 	cps3.ss      = calloc(1, CPS3_SS_SIZE);
 	cps3.pal     = calloc(CPS3_PAL_ENTRIES, sizeof(uint16_t));
-	cps3.pal_conv = calloc(CPS3_PAL_ENTRIES + 2, sizeof(uint16_t));
+	/* Align the converted palette to 256 colours so rgb_pen() can OR
+	   an eight-bit pen directly into a palette's halfword address. */
+	pal_conv_alloc = calloc(CPS3_PAL_ENTRIES + 2 + 255, sizeof(uint16_t));
+	cps3.pal_conv = pal_conv_alloc ? (uint16_t *)(((uintptr_t)pal_conv_alloc + 511) &
+		~(uintptr_t)511) : NULL;
 
 	/* fixed allocations first; the flash page pool takes what is left */
 	if (!cps3_video_init() || sh2_init(&msh2, 0, &ssh2) != 0) {
@@ -3320,6 +3454,7 @@ void cps3_exit(void)
 {
 	uint32_t i;
 
+	drc_list_count = 0;
 	ahead_count = ahead_next = 0;
 	ahead_pcs = NULL;
 #ifdef DRC_SH2
@@ -3351,7 +3486,8 @@ void cps3_exit(void)
 	cram_alloc = NULL;
 	free(cps3.ss);
 	free(cps3.pal);
-	free(cps3.pal_conv);
+	free(pal_conv_alloc);
+	pal_conv_alloc = NULL;
 	memset(&cps3, 0, sizeof(cps3));
 }
 

@@ -376,10 +376,11 @@ static const int tcache_sizes[TCACHE_BUFFERS] = {
   DRC_TCACHE_SIZE / 32, // ... slave
 };
 
-// NJEMU: SH2_DRC_SMALL sizes the descriptor rings for memory-constrained
-// hosts (PSP). CPS3 sfiii3 gameplay measured ~2200 blocks / ~9500 entries.
+// NJEMU: learned lists can fill 4096 blocks with only ~16k entries.
+// On PSP trade 1536 24-byte entries for 1024 36-byte block descriptors
+// without taking memory from the graphics page pool.
 #ifdef SH2_DRC_SMALL
-#define BLOCK_MAX_COUNT(tcid)		((tcid) ? 64 : 16*256)
+#define BLOCK_MAX_COUNT(tcid)		((tcid) ? 64 : 20*256)
 #else
 #define BLOCK_MAX_COUNT(tcid)		((tcid) ? 256 : 32*256)
 #endif
@@ -387,7 +388,7 @@ static struct ring_buffer block_ring[TCACHE_BUFFERS];
 static struct block_desc *block_tables[TCACHE_BUFFERS];
 
 #ifdef SH2_DRC_SMALL
-#define ENTRY_MAX_COUNT(tcid)		((tcid) ? 512 : 64*512)
+#define ENTRY_MAX_COUNT(tcid)		((tcid) ? 512 : 61*512)
 #else
 #define ENTRY_MAX_COUNT(tcid)		((tcid) ? 8*512 : 256*512)
 #endif

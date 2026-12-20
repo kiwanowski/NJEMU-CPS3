@@ -99,17 +99,33 @@ and 40% of the source bytes dictionary pairs. So the decoder
 (`do_char_dma()`) keeps the last table read while the list's table
 address stays the same (the graphics flash is never written) and notes,
 for each dictionary pair of two literals, the BE16 word they make at an
-even offset (one halfword store). It stores each literal directly and
-fills each run inline: the BE16 byte swap maps an even-aligned,
-even-length range onto itself, so only an odd first or last byte needs
-the swap, up to four halfwords are stored without a loop and longer runs
-a word at a time. It stops on one comparison: FBNeo's two (past the end of
-the RAM, length used up) because its remaining count and the output
-offset always add up to destination + length. A run that would reach the
-end of character RAM keeps FBNeo's byte-at-a-time code, whose return
-value differs there. Every DMA of the five games' regression runs (attract
-and fight, with and without paging: over 500,000) decodes identically to
-the earlier decoder; on the host it is 10-30% faster.
+even offset (one halfword store). Both processors use `dma_fast()` in the
+interior of a transfer. Each source byte produces at least one output byte,
+so limiting the next output span by the input window also keeps the reads
+inside the current flash page. This leaves one bound check per token.
+
+The single-literal case falls through in the fast loop. At an odd BE16
+offset on a little-endian host, the two bytes of a literal pair go to
+offsets -1 and +2 relative to the output pointer. Runs use only the low
+six bits of the preceding literal. The loop can therefore keep the
+packed pair and extract the last byte when returning to its caller.
+
+After an odd leading byte, the fast loop writes two aligned halfwords
+unconditionally. Longer runs continue eight bytes at a time. On PSP
+GCC 15 the loop uses `novector` to
+avoid generating another loop with runtime alignment and length checks.
+The fast loop starts a token only with more than 135 bytes left in this
+processor's part of the transfer. Two 64-byte runs plus seven bytes of
+padding fit. Later tokens replace the padding. The checked tail uses exact
+stores and retains FBNeo's stop rules for a dictionary pair, a split
+between processors and the end of character RAM.
+
+The 8bpp decoder used in New Generation has different run rules. Two
+equal literals make the following byte a count, with 0xff meaning zero.
+Both bytes of a dictionary pair are processed before testing the output
+length. When neither byte is a count and the destination is even, the
+pair goes to character RAM in a single halfword store. Runs use the
+exact fill routine, splitting at the 8 MiB boundary when necessary.
 
 At scene changes the games repeat large DMAs (whole sets of stage and
 character graphics, up to a megabyte in a frame) into character RAM that
@@ -200,6 +216,30 @@ On the host, 3rd Strike with an 8 MB pool: blocking reads 130 -> 43 in the
 scripted fight and 292 -> 129 in 12,000 attract frames, for about 60% more
 reading in total.
 
+**Learning the graphics read order.** During a paged session with background
+I/O, the emulation thread records the first use of up to 256 distinct
+graphics pages. On normal game exit it saves the order in
+`cache/<set>.pages`, keeping unused hints from the previous session at the
+end if there is space. The file contains one decimal 64 KB page number per
+line. A fresh installation can supply `cache/<set>.seed.pages` for the
+first run. The two files are independent of the SH-2 block lists.
+
+The background reader takes at most one hint per frame after sound and
+sequential requests. It starts with a prefix of up to two thirds of the
+pool's slot count. As the game uses these pages, it can read further
+down the list. Beyond that prefix it allows up to 32 unused hints or a
+fifth of the pool, whichever is smaller. Repeated hits on the same page
+do not advance the window. Planned reads stop when eight slots remain
+free and never evict a resident page. Demand reads evict unused hints
+first. A new scene can still need blocking reads, especially with a
+different set of characters. Without background I/O the lists have no
+effect.
+
+On the host, use `CPS3_FLASH_RECORD=path` with `cps3_headless -P 0:16`
+to record a run, and `CPS3_FLASH_PLAN=path` to replay the hints.
+The host simulates background reads completing on the second poll.
+Compare page counts, waits and frame hashes. Measure time on the PSP.
+
 **Renderer caches.** Tilemaps are drawn per tile block; a 2-bit row class
 per character-RAM tile row (blank / opaque / mixed) skips or simplifies
 pixel work and is invalidated by every character DMA (with a 0x400 margin)
@@ -208,15 +248,25 @@ and by direct character-RAM writes; the text layer keeps a blank-tile cache.
 **Memory traffic on the PSP.** The real PSP (16 KB 2-way data cache, slow
 RAM) is limited by memory traffic, which PPSSPP does not model.
 
-Strip rendering: for 1:1 screens `cps3_render()` records the sprite list
-once (`emit_tile()` / `emit_tilemap()`), sorts the commands into strips of
-4 lines (`cps3_set_strip_rows()`: 2, 4 or 8; `CPS3_STRIP_ROWS` sets it at
-start-up), and for each strip replays its commands, in list order and
-clipped to the strip, into an index buffer, then resolves the strip to
-colours. Each strip's index lines are made zero before it is drawn and
-dropped once resolved (`strip_clear()`, `resolve_strip()`): on the PSP they
-are taken into the cache with `cache 24` and dropped with `cache 25` (Hit
-Invalidate), so they are neither read from RAM nor written back. With
+**Strip rendering.** For 1:1 screens `cps3_render()` records the sprite
+list once and sorts the commands into strips of four lines. Each strip
+replays its commands in list order. Use `cps3_set_strip_rows()` or
+`CPS3_STRIP_ROWS` to select 2, 4 or 8 lines.
+
+In A and S, a strip with no blending draws directly into the 16-bit
+framebuffer. `draw_direct()` fills it with the current colour of palette
+entry zero. A nonzero pen replaces the colour underneath. Tilemap columns
+at either edge are clipped because the framebuffer has no margins.
+The converted palette starts on a 512-byte boundary so `rgb_pen()` can
+combine a palette's halfword address with an eight-bit pen using OR.
+This preserves overlapping bits in six-bit palettes.
+
+Blending combines bits of the underlying palette index, so
+`bucket_commands()` marks every strip touched by a blending command for
+indexed drawing. Screen zoom and variant M also use indexes. The indexed
+path clears the strip before drawing and drops it after the palette
+lookup (`strip_clear()`, `resolve_strip()`). On PSP these use `cache 24`
+and `cache 25` to avoid reading and writing the temporary lines in RAM. With
 8-line strips (13-17 KB of index lines) that barely helped: on a PSP-3000
 the strip filled the 16 KB data cache, the tile data drawn into it pushed
 most lines out anyway, and 9-15k lines a frame were still written back,
@@ -230,9 +280,8 @@ order at any height, so the output is identical.
 The text layer of a 1:1 frame is drawn in the strips too: `text_record()`
 lists the cells `draw_ss_layer()` would draw (in its order, rowscroll
 redraws included, with the blank-tile cache worked out on the main CPU),
-and each strip draws its 8-line row's cells over its index lines last
-(`draw_text()`), as the palette indexes whose colours `draw_ss_layer()`
-writes over the resolved frame, so the resolve makes the same picture.
+and each strip draws its 8-line row's cells last in the same format as
+the rest of that strip.
 Before, a screen full of text (1,344 cells; menus, fades, win quotes)
 cost the main CPU 1.5-2 ms a frame on a PSP-3000, mostly rereading the
 frame's lines from RAM. Zoomed frames (whose text is not zoomed), the
@@ -264,13 +313,12 @@ jobs on a thread (below).
 S, the default with the ME: posting `cps3_split_work()` writes the main
 CPU's data cache back, so the ME (which empties its own data cache before
 each job) reads the frame's state as the main CPU left it, through plain
-pointers as MvC2's list build on the ME does. The ME draws and resolves
-strips from the bottom up with a second copy of the drawing functions
-(`cps3_draw.inc`, included twice by `cps3_video.c`, the second time with
-the ME's own `row_base`/`clip_y0`... in a cache line only it touches), in
-its own strip buffer and data cache, and leaves each finished strip's
-frame lines in memory; the main CPU draws from the top as A does. Who
-takes the next strip is settled by three counters, each written by one
+pointers. The ME draws strips from the
+bottom up and writes the finished framebuffer lines back to memory.
+Both processors use the same drawing functions with separate
+`draw_target_t` values. The two inclusions of `cps3_draw.inc` generate
+the indexed and direct-colour versions. The main CPU draws from the top
+as A does. Who takes the next strip is settled by three counters, each written by one
 side and reached uncached by both (`split_claim()`, `cps3_split_work()`):
 a side asks for a strip by writing its counter, syncs and reads the
 other's; at least one of them sees the other's request, and when both do
@@ -318,7 +366,7 @@ compressed DMAs (280 KB to 1.4 MB each, 0.9-1.9 MB a list in the fight
 scripts) to destinations that do not touch. A list of at least 64 KB to
 decode, with at least 32 KB for the second processor (`SPLIT_MIN`), is
 split into groups of entries whose ranges
-(destination to length + 64, rounded out to cache lines) meet, and the
+(destination through length plus the last run, rounded out to cache lines) meet, and the
 largest groups go to the side with less to decode; the second processor
 decodes its groups straight into character RAM while the main CPU decodes
 the rest, so the two never write the same cache line. The main CPU holds
@@ -335,7 +383,11 @@ DMA-skip note); doing that after its own entries only changes which tiles
 the skip bookkeeping counts as written, which the skip's exactness makes
 harmless. Should it refuse a page (too many held), the job stops between
 two source bytes and leaves the rest to the main CPU, which goes on from
-where it stopped (`char_dma_from()`). Lists with other kinds of entries,
+where it stopped (`char_dma_from()`). In mixed lists, the main CPU
+keeps 8bpp entries and all entries sharing their output lines. The range
+check reserves 256 extra bytes for an 8bpp pair (one literal and up to
+255 repeats) and 64 for a normal run. The worker can decode independent
+normal groups in parallel. Lists with other kinds of entries,
 entries near the end of character RAM or over the list itself are not
 split. On the host, `CPS3_TEST_RESOLVER=1` runs the job on a thread of its
 own, started at the main CPU's first wait or, with `CPS3_TEST_JOB=early`,
@@ -365,8 +417,8 @@ processor's share and how long the main CPU waited for it ("N KB decoded
 On a PSP-3000 that left the second processor about 10% of all decoding
 (3466 KB in 85 ms instead of 114 at best): many of the large lists are
 one entry (430-910 KB), and others have one entry much larger than the
-rest. Such an entry is now shared: when the sides stay further apart than
-40/60, the largest entry that is the last (in the list's order) of a group
+rest. When the second processor has less than a third of the output,
+the largest eligible entry that is the last (in the list's order) of a group
 the main CPU has is decoded by both, its group's other entries staying
 with the main CPU; they must end before the second processor's part
 (which starts later if need be), and as they come earlier in the list the
@@ -380,10 +432,18 @@ fight 3.0 -> 3.8 MB, sfiii3 attract 10.4 -> 10.8 MB). The main CPU decodes its s
 two source bytes where the output has reached s bytes (`char_dma_part()`:
 a pair's second byte is always decoded with its first), at the entry's
 place in the list; the second processor reads the start's source without
-output (`split_skim()`, counting the output and keeping the last literal
-byte), which by the same rule ends at the same byte, and decodes the rest.
-s evens the loads out with the skim counted at a quarter of decoding
-(s is about 57% of a lone entry). The cache line the main CPU's part ends
+output (`split_skim()`) and decodes the rest. The scan sums four source
+bytes at a time when the first three cannot reach the split point, then
+finishes one at a time. It finds the last literal by looking back from
+the end of each scanned window. A window made entirely of runs retains
+the preceding literal. This keeps both decoders at the same boundary.
+
+The split estimates scanning at a quarter of the cost of decoding.
+For shared entries of at least 256 KiB the planner estimates worker
+throughput at nine tenths of main CPU throughput, giving the main CPU
+about 61% of a lone entry. Smaller jobs keep the three-fifths estimate
+(about 74% to the main CPU). These are scheduling estimates. The
+cache line the main CPU's part ends
 in is the main CPU's: the second processor decodes its bytes of that line
 into an edge buffer (`split_edge`, three lines, as the decoder may run up
 to 127 bytes past the line before reaching a boundary) and copies those
@@ -456,8 +516,8 @@ stdio splits large reads into 1 KB buffer refills.
 Writes that cover whole cache lines take them with the Allegrex's
 `cache 24` (Create Dirty Exclusive, `cps3_lines_new()` in
 `src/cps3/cps3_cache.h`): a store that misses the data cache otherwise
-reads the 64-byte line from RAM first. The resolve takes each output line
-before writing it, character DMA takes the lines up to 512 bytes ahead of
+reads the 64-byte line from RAM first. Direct drawing and resolve take each output line
+before writing it, character DMA takes the lines up to 2 KB ahead of
 its output, and the sprite list DMA copies a kilobyte at a time. A taken
 line's old contents are lost, so only lines that are written completely
 before anything reads them may be taken. `cps3_lines_drop()` (`cache 25`,
@@ -467,7 +527,7 @@ keeps stale data, which must be rewritten before it is read.
 **Pacing.** CPS-3 configs default to Adaptive VSync: a frame that overruns
 16.7 ms is shown at once instead of waiting for another refresh, which
 would halve the speed, but it tears. VSync "Triple buffer"
-keeps a third colour buffer in EDRAM: a finished frame is set to
+(`video_driver_t::flipScreenQueued()`, keeps a third colour buffer in EDRAM: a finished frame is set to
 appear at the next vblank (`PSP_DISPLAY_SETBUF_NEXTFRAME`) and the next
 frame is drawn at once in the buffer that is neither on screen nor
 queued, so a late frame neither tears nor waits; only a frame finished

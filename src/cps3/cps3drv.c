@@ -756,6 +756,31 @@ static uint64_t debug_emu_us, debug_render_us, debug_wait_us, debug_last_us, deb
 /* blocks translated ahead (drc_ahead()) this interval, part of the wait */
 static uint32_t debug_ahead_blocks;
 static uint64_t debug_ahead_us;
+/* One bounded report per interval. DMA may include a flash read, and a
+   single frame can have all three costs. Keep them separate. */
+typedef struct {
+	unsigned dma, flash, drc;
+} debug_cost_t;
+
+static struct {
+	unsigned count, with_dma, with_flash, with_drc;
+	unsigned frame, total, emu, wait, render;
+	debug_cost_t cost;
+} debug_slow;
+
+static debug_cost_t debug_cost(void)
+{
+	debug_cost_t cost = {
+		(unsigned)cps3_profile.chardma_us,
+		(unsigned)(debug_flash_us + debug_bg_wait_us),
+		0
+	};
+#ifdef DRC_SH2
+	cost.drc = (unsigned)sh2_drc_translate_us;
+#endif
+	return cost;
+}
+
 #define DEBUG_LOG_SIZE 32768
 static char debug_log_first[DEBUG_LOG_SIZE];
 static char *debug_log_buf = debug_log_first;   /* the one being filled */
@@ -1225,6 +1250,7 @@ static void debug_init(void)
 	debug_enabled = 0;
 	debug_dump_every = 0;
 	debug_frame = debug_rendered = debug_last_reads = 0;
+	memset(&debug_slow, 0, sizeof(debug_slow));
 	debug_last_bg_reads = debug_last_bg_used = 0;
 	debug_bg_wait_us = 0;
 	debug_set_clock(NULL);
@@ -1330,17 +1356,36 @@ static void debug_dump_frame(void)
 	fclose(f);
 }
 
-static void debug_frame_done(int rendered)
+static void debug_frame_done(int rendered, uint64_t t0, uint64_t t1, uint64_t t2,
+	debug_cost_t start)
 {
-	if (debug_sampling) {
-		uint64_t now = ticker_driver->currentUs(ticker_data);
-		uint32_t us = (uint32_t)(now - debug_frame_us);
+	uint64_t now = ticker_driver->currentUs(ticker_data);
+	uint64_t us = now - debug_frame_us;
 
-		debug_frame_us = now;
-		ticker_driver->sampleFrame(ticker_data, us, us > DEBUG_PAUSE_US);
-	}
+	debug_render_us += now - t2;
+	debug_frame_us = now;
+	if (debug_sampling)
+		ticker_driver->sampleFrame(ticker_data, (uint32_t)us, us > DEBUG_PAUSE_US);
 	debug_frame++;
 	debug_rendered += rendered;
+	if (us > DEBUG_SLOW_FRAME_US && us <= DEBUG_PAUSE_US) {
+		debug_cost_t cost = debug_cost();
+		cost.dma -= start.dma;
+		cost.flash -= start.flash;
+		cost.drc -= start.drc;
+		debug_slow.count++;
+		debug_slow.with_dma += cost.dma >= 1000;
+		debug_slow.with_flash += cost.flash >= 1000;
+		debug_slow.with_drc += cost.drc >= 1000;
+		if (us > debug_slow.total) {
+			debug_slow.frame = debug_frame;
+			debug_slow.total = (unsigned)us;
+			debug_slow.emu = (unsigned)(t1 - t0);
+			debug_slow.wait = (unsigned)(t2 - t1);
+			debug_slow.render = (unsigned)(now - t2);
+			debug_slow.cost = cost;
+		}
+	}
 	if (debug_dump_every > 0 && (debug_frame % debug_dump_every) == 0) {
 		if (!rendered) {
 			uint16_t *fb = ensure_frame_buffer();
@@ -1370,6 +1415,14 @@ static void debug_frame_done(int rendered)
 			(unsigned)(reads - debug_last_reads), (unsigned)(debug_flash_us / 1000),
 			(unsigned)(bg_reads - debug_last_bg_reads), (unsigned)(bg_used - debug_last_bg_used),
 			(unsigned)(debug_bg_wait_us / 1000));
+		if (debug_slow.count) {
+			debug_log("cps3:   slow %u (>=1 ms: chardma %u, flash %u, drc %u), worst frame %u: "
+				"%u us, emu %u, wait %u, render %u, chardma %u, flash %u, drc %u us\n",
+				debug_slow.count, debug_slow.with_dma, debug_slow.with_flash, debug_slow.with_drc,
+				debug_slow.frame, debug_slow.total, debug_slow.emu, debug_slow.wait, debug_slow.render,
+				debug_slow.cost.dma, debug_slow.cost.flash, debug_slow.cost.drc);
+			memset(&debug_slow, 0, sizeof(debug_slow));
+		}
 		debug_log("cps3:   draw (strips of %d lines, resolve %c%s) = clear %u + tilemaps %u + "
 			"sprites %u + resolve %u + text %u ms%s%s\n", debug_strip_rows,
 			debug_resolve_variant >= 0 && debug_resolve_variant < 3 ? "AMS"[debug_resolve_variant] : '?',
@@ -1382,6 +1435,9 @@ static void debug_frame_done(int rendered)
 			debug_dma_note(),
 			(unsigned)(cps3_profile.paldma_us / 1000), (unsigned)(cps3_profile.sprdma_us / 1000),
 			(unsigned)(debug_sound_us / 1000));
+		if (cps3_profile.chardma_alt)
+			debug_log("cps3:   8bpp DMA: %u bytes, worker decoded %u normal bytes in those lists\n",
+				(unsigned)cps3_profile.chardma_alt, (unsigned)cps3_profile.chardma_mixed_worker);
 #ifdef DRC_SH2
 		/* part of sh2 above */
 		if (sh2_drc_translate_blocks)
@@ -1417,8 +1473,10 @@ static void debug_frame_done(int rendered)
 #endif
 		if ((debug_frame % 600) == 0 && cps3_flash_is_paged()) {
 			const cps3_flash_stats_t *fs = cps3_flash_stats();
-			debug_log("cps3:   graphics flash: %u of %u KB held for the sound chip\n",
-				(unsigned)(fs->sound_locked * 64), (unsigned)(fs->resident_pages * 64));
+			debug_log("cps3:   graphics flash: %u of %u KB held for the sound chip, "
+				"%u startup pages read (%u used), %u evictions\n",
+				(unsigned)(fs->sound_locked * 64), (unsigned)(fs->resident_pages * 64),
+				(unsigned)fs->planned_reads, (unsigned)fs->planned_used, (unsigned)fs->evictions);
 		}
 		debug_last_reads = reads;
 		debug_last_bg_reads = bg_reads;
@@ -1475,6 +1533,7 @@ static void drc_list_path(char *path, size_t size, const char *suffix)
 static void drc_list_load(void)
 {
 	char path[PATH_MAX];
+	uint32_t seeded;
 
 	drc_list_loaded = drc_list_saved = 0;
 	if (!cps3_using_drc)
@@ -1485,17 +1544,18 @@ static void drc_list_load(void)
 		return;
 	drc_list_path(path, sizeof(path), "");
 	drc_list_loaded = cps3_drc_list_load(path, game->name, drc_list, CPS3_DRC_LIST_MAX);
-	if (drc_list_loaded) {
+	drc_list_path(path, sizeof(path), ".seed");
+	seeded = cps3_drc_list_seed(path, game->name, drc_list, CPS3_DRC_LIST_MAX, drc_list_loaded);
+	if (seeded) {
+		if (debug_enabled && drc_list_loaded)
+			debug_log("cps3: recompiler: boot addresses differ, ignoring %u blocks in cache/%s.drc\n",
+				(unsigned)drc_list_loaded, game->name);
+		drc_list_loaded = seeded;
+	} else
 		drc_list_saved = drc_list_loaded;
-	} else {
-		/* drc_list_saved 0: the first chance writes cache/<set>.drc */
-		drc_list_path(path, sizeof(path), ".seed");
-		drc_list_loaded = cps3_drc_list_load(path, game->name, drc_list, CPS3_DRC_LIST_MAX);
-	}
 	if (debug_enabled)
 		debug_log("cps3: recompiler: %u blocks listed in cache/%s%s.drc\n",
-			(unsigned)drc_list_loaded, game->name,
-			drc_list_loaded && strstr(path, ".seed.drc") ? ".seed" : "");
+			(unsigned)drc_list_loaded, game->name, seeded ? ".seed" : "");
 }
 
 /* Translating ahead after the next frame was emulated, until
@@ -1612,14 +1672,43 @@ static void drc_list_store(void)
 			(unsigned)count, game->name, ok ? "" : " (could not write it)");
 }
 
-static void drc_list_save(void)
+static void drc_list_free(void)
 {
-	drc_list_store();
 	drc_ahead_on = 0;
 	free(drc_list);
 	drc_list = NULL;
 	drc_list_loaded = 0;
 	drc_list_saved = 0;
+}
+
+/* The personal page order takes precedence over the optional seed. */
+static void flash_plan_load(void)
+{
+	char path[PATH_MAX];
+	uint32_t n;
+
+	snprintf(path, sizeof(path), "%scache/%s.pages", launchDir, game->name);
+	n = cps3_flash_plan_load(path);
+	if (!n) {
+		snprintf(path, sizeof(path), "%scache/%s.seed.pages", launchDir, game->name);
+		n = cps3_flash_plan_load(path);
+	}
+	if (debug_enabled)
+		debug_log("cps3: graphics flash: %u startup page hints%s%s\n",
+			(unsigned)n, n ? " in " : "", n ? path : "");
+}
+
+static void flash_plan_save(void)
+{
+	char path[PATH_MAX];
+	int n;
+
+	snprintf(path, sizeof(path), "%scache/%s.pages", launchDir, game->name);
+	n = cps3_flash_plan_save(path);
+	if (debug_enabled && n < 0)
+		debug_log("cps3: could not write %s\n", path);
+	if (debug_enabled && n > 0)
+		debug_log("cps3: graphics flash: %d page hints saved in %s\n", n, path);
 }
 
 static int cps3_drv_init(void)
@@ -1698,6 +1787,8 @@ static int cps3_drv_init(void)
 		if (debug_enabled && added)
 			debug_log("cps3: graphics flash: %u KB more held in memory once loaded\n",
 				(unsigned)(added * 64));
+		if (flash_bg >= 0)
+			flash_plan_load();
 	}
 	if (debug_enabled)
 		debug_log("cps3: memory: largest free block %u KB after loading\n",
@@ -1708,19 +1799,23 @@ static int cps3_drv_init(void)
 	return 1;
 }
 
-static void cps3_drv_exit(void)
+static void cps3_drv_exit(int loaded)
 {
 	if (worker_on)
 		stop_worker();
-	if (game)
-		drc_list_save();
+	/* game is selected before its ROMs and saved state are loaded. */
+	if (loaded)
+		drc_list_store();
+	drc_list_free();
+	if (loaded && flash_bg >= 0)
+		flash_plan_save();
 	debug_sample_report(1);
 	debug_log_flush();
 	debug_writer_stop();
 	debug_enabled = 0;
 	debug_set_clock(NULL);
 	video_driver->clearScreen(video_data);
-	if (game) {
+	if (loaded) {
 		nvram_save();
 		save_gamecfg(game_name);
 	}
@@ -1756,6 +1851,7 @@ static void cps3_run(void)
 					(unsigned)cps3_debug_pc());
 			if (debug_enabled) {
 				uint32_t c[4][TICKER_CPU_COUNTERS] = {{0}};
+				debug_cost_t start = debug_cost();
 				int cpu = debug_cpu_read(c[0]);
 				uint64_t t0 = ticker_driver->currentUs(ticker_data), t1, t2;
 				int rendered;
@@ -1779,8 +1875,7 @@ static void cps3_run(void)
 				}
 				debug_emu_us += t1 - t0;
 				debug_wait_us += t2 - t1;
-				debug_render_us += ticker_driver->currentUs(ticker_data) - t2;
-				debug_frame_done(rendered);
+				debug_frame_done(rendered, t0, t1, t2, start);
 			} else {
 				cps3_run_frame();
 				drc_ahead();
@@ -1807,11 +1902,14 @@ void cps3_main(void)
 	Loop = LOOP_RESET;
 
 	while (Loop >= LOOP_RESTART) {
+		int loaded;
+
 		Loop = LOOP_EXEC;
 		fatal_error = 0;
 		video_driver->clearScreen(video_data);
 
-		if (cps3_drv_init()) {
+		loaded = cps3_drv_init();
+		if (loaded) {
 			if (sound_init()) {
 				if (emu_test_exit_after_init())
 					Loop = LOOP_EXIT;
@@ -1820,7 +1918,7 @@ void cps3_main(void)
 				sound_exit();
 			}
 		}
-		cps3_drv_exit();
+		cps3_drv_exit(loaded);
 		show_fatal_error();
 	}
 }

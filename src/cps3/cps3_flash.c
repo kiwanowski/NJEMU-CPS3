@@ -40,6 +40,15 @@
 #define PREFETCH_AHEAD  3
 #define PREFETCH_QUEUE  8
 
+/* A 64 MB SIMM image has 1,024 pages. Keep the two small lists off the
+   worker's stack. They are only touched by the emulation thread. */
+#define PLAN_MAX 256
+#define PLAN_PAGES 1024
+/* After the initial batch, keep at most 2 MiB of unused hints in flight
+   or resident, less on a small pool. */
+#define PLAN_AHEAD 32
+enum { PREFETCH_NONE, PREFETCH_NEXT, PREFETCH_PLAN };
+
 /* the sound chip's pages: kept when a voice is keyed on (at most this many
    of its sample; the mixer asks for later ones as it gets there). Once
    they are more than a quarter of the pool, those no voice has read for
@@ -100,6 +109,10 @@ static struct {
 	uint32_t sound_loading;        /* pages in REQ_LOADING */
 	uint32_t queue[PREFETCH_QUEUE];
 	uint32_t queue_len;
+	uint16_t plan[PLAN_MAX], accessed[PLAN_MAX];
+	uint32_t plan_count, plan_next, access_count;
+	uint8_t seen[PLAN_PAGES / 8];
+	int io_plan;
 } fl;
 
 uint8_t **cps3_flash_pages;
@@ -369,6 +382,67 @@ int cps3_flash_is_paged(void)
 	return fl.paged;
 }
 
+/* One decimal 64 KB page number per line. A hint can only change when a
+   real page is read. Missing, stale or invalid lists need no recovery. */
+uint32_t cps3_flash_plan_load(const char *path)
+{
+	char line[16];
+	FILE *f;
+	unsigned i;
+
+	if (!fl.read_start || fl.frames || fl.plan_count)
+		return 0;
+	f = fopen(path, "r");
+	if (!f)
+		return 0;
+	for (i = 0; i < PLAN_MAX && fgets(line, sizeof(line), f); i++) {
+		char *end;
+		unsigned long page = strtoul(line, &end, 10);
+
+		if (end == line || (*end && *end != '\r' && *end != '\n') ||
+		    page < fl.pinned_pages || page >= fl.page_count || page >= PLAN_PAGES)
+			continue;
+		fl.plan[fl.plan_count++] = (uint16_t)page;
+	}
+	fclose(f);
+	return fl.plan_count;
+}
+
+static void note_page(uint32_t page)
+{
+	uint8_t bit = 1u << (page & 7);
+
+	if (page >= PLAN_PAGES || fl.access_count == PLAN_MAX || !fl.read_start ||
+	    page < fl.pinned_pages || (fl.seen[page >> 3] & bit))
+		return;
+	fl.seen[page >> 3] |= bit;
+	fl.accessed[fl.access_count++] = (uint16_t)page;
+}
+
+int cps3_flash_plan_save(const char *path)
+{
+	uint32_t i;
+	FILE *f;
+	int ok = 1;
+
+	if (!fl.read_start || !fl.access_count)
+		return 0;
+	/* Keep the unused tail of the previous list after a short session. */
+	for (i = 0; i < fl.plan_count; i++)
+		note_page(fl.plan[i]);
+	if (fl.plan_count == fl.access_count &&
+	    !memcmp(fl.plan, fl.accessed, fl.access_count * sizeof(fl.accessed[0])))
+		return 0;
+	f = fopen(path, "w");
+	if (!f)
+		return -1;
+	for (i = 0; ok && i < fl.access_count; i++)
+		ok = fprintf(f, "%u\n", (unsigned)fl.accessed[i]) > 0;
+	if (fclose(f) != 0)
+		ok = 0;
+	return ok ? (int)fl.access_count : -1;
+}
+
 /* least recently used slot that the sound chip does not hold */
 static uint32_t pick_victim(void)
 {
@@ -427,8 +501,10 @@ static void install_spare(uint32_t page, int sound)
 	fl.slots[s].mem = fl.spare;
 	fl.spare = mem;
 	fl.slots[s].page = (int32_t)page;
-	fl.slots[s].stamp = ++fl.clock;
-	fl.slots[s].prefetched = !sound;
+	/* An unused speculative page is the first eviction candidate. */
+	fl.slots[s].stamp = fl.io_plan ? 0 : ++fl.clock;
+	fl.slots[s].prefetched = sound ? PREFETCH_NONE :
+		fl.io_plan ? PREFETCH_PLAN : PREFETCH_NEXT;
 	fl.page_slot[page] = (int32_t)s;
 	if (sound) {
 		fl.sound_loading--;
@@ -468,6 +544,12 @@ static void io_finish(int wait)
 	page = (uint32_t)fl.io_page;
 	fl.io_page = -1;
 	if (r > 0 && !fl.pages[page]) {
+		if (fl.io_plan) {
+			/* Demand reads may have filled the pool while this ran. */
+			if (fl.stats.faults + fl.stats.bg_reads >= fl.slot_count)
+				return;
+			fl.stats.planned_reads++;
+		}
 		fl.stats.bg_reads++;
 		install_spare(page, fl.io_sound);
 		return;
@@ -497,8 +579,22 @@ static void queue_prefetch(uint32_t page)
 	fl.queue[fl.queue_len++] = page;
 }
 
+/* Start with the first two thirds of a pool's worth of hints. Only
+   extend this prefix when the game actually uses the planned pages.
+   Keep eight slots free for sound and unexpected graphics requests. */
+static int plan_ready(void)
+{
+	uint32_t unused = fl.stats.planned_reads - fl.stats.planned_used;
+
+	if (fl.plan_next >= fl.plan_count ||
+	    fl.stats.faults + fl.stats.bg_reads + 8 >= fl.slot_count)
+		return 0;
+	return fl.plan_next < fl.slot_count * 2 / 3 ||
+		(unused < PLAN_AHEAD && unused < fl.slot_count / 5);
+}
+
 /* start the next background read if none is running: sound pages first */
-static void io_start(void)
+static void io_start(int allow_plan)
 {
 	uint32_t i;
 
@@ -523,14 +619,22 @@ static void io_start(void)
 				continue;
 			}
 		}
-		if (!found) {
-			if (!fl.queue_len)
-				return;
+		fl.io_plan = 0;
+		if (!found && fl.queue_len) {
 			page = fl.queue[0];
 			memmove(fl.queue, fl.queue + 1, (fl.queue_len - 1) * sizeof(fl.queue[0]));
 			fl.queue_len--;
 			if (fl.pages[page])
 				continue;
+		} else if (!found) {
+			/* At most one planned read per frame, behind sound and
+			   sequential reads. */
+			if (!allow_plan || !plan_ready())
+				return;
+			page = fl.plan[fl.plan_next++];
+			if (fl.pages[page])
+				continue;
+			fl.io_plan = 1;
 		}
 		fl.io_size = page_bytes(page);
 		if (!fl.read_start(fl.ctx, page << CPS3_FLASH_PAGE_SHIFT, fl.spare, fl.io_size)) {
@@ -546,12 +650,15 @@ static void io_start(void)
 /* a page read ahead is used for the first time: keep reading ahead */
 static void prefetch_used(uint32_t page, int32_t s)
 {
-	fl.slots[s].prefetched = 0;
+	if (fl.slots[s].prefetched == PREFETCH_PLAN)
+		fl.stats.planned_used++;
+	else
+		queue_prefetch(page + PREFETCH_AHEAD);
+	fl.slots[s].prefetched = PREFETCH_NONE;
 	fl.stats.bg_used++;
-	queue_prefetch(page + PREFETCH_AHEAD);
 	/* 'page' was just stamped, so collecting a finished read cannot evict it */
 	io_finish(0);
-	io_start();
+	io_start(0);
 }
 
 /* emulation thread: make 'page' resident and return it */
@@ -562,6 +669,7 @@ const uint8_t *cps3_flash_fault(uint32_t page)
 
 	if (page >= fl.page_count)
 		return NULL;
+	note_page(page);
 	if (fl.pages[page]) {
 		int32_t hit = fl.page_slot[page];
 		if (hit >= 0) {
@@ -600,7 +708,7 @@ const uint8_t *cps3_flash_fault(uint32_t page)
 	if (fl.read_start) {
 		for (k = 1; k <= PREFETCH_AHEAD; k++)
 			queue_prefetch(page + k);
-		io_start();
+		io_start(0);
 	}
 	return dst;
 }
@@ -611,6 +719,7 @@ const uint8_t *cps3_flash_hold(uint32_t page)
 
 	if (!fl.paged || page >= fl.page_count || !fl.pages[page])
 		return NULL;
+	note_page(page);
 	s = fl.page_slot[page];
 	if (s < 0)
 		return fl.pages[page];          /* pinned: always resident */
@@ -759,7 +868,7 @@ void cps3_flash_service(void)
 			pin_slot(i, s);
 		}
 	}
-	io_start();
+	io_start(1);
 	cps3_flash_last_page = 0xffffffff;
 }
 

@@ -24,6 +24,42 @@ of this fork.
   draws about half of each frame and shares the largest graphics
   transfers.
 
+## Installing
+
+1. Build or download the `CPS3` folder (see [Building](#building)) and copy it
+   to `ms0:/PSP/GAME/CPS3` on the memory stick.
+2. Put the ROM zips in `roms/`. Use FBNeo or MAME sets; files are matched by
+   CRC, so merged sets whose SIMM images sit in sub-folders work, and clone
+   sets fall back to their parent zip.
+3. Raise the game CPU clock in your custom firmware (333 MHz, or ARK's
+   overclock, which the tests above used). NJEMU CPS3 never changes the
+   clock itself; at the default 222 MHz the games run well below full
+   speed.
+4. Start NJEMU CPS3 from the XMB and pick a game.
+
+The PSP cannot hold a game's whole graphics flash (up to 64 MB). The first
+time a game starts, NJEMU CPS3 writes an uncompressed copy to
+`cache/<set>.c3f` (36-64 MB, which takes a while) and then pages it in 64 KB
+blocks, keeping the sound samples resident. Leave enough free space on the
+memory stick.
+
+### Controls
+
+| PSP | CPS-3 |
+|---|---|
+| Square | Light Punch |
+| Triangle | Medium Punch |
+| R | Heavy Punch |
+| Cross | Light Kick |
+| Circle | Medium Kick |
+| L | Heavy Kick |
+| Select | Coin |
+| Start | Start |
+| L + R + Start | Service switch (opens the game's test menu) |
+
+L + R + Select returns to the file browser and Start + Select opens the
+emulator menu.
+
 ## Building
 
 PSP (needs [pspdev](https://github.com/pspdev/pspdev), which provides the

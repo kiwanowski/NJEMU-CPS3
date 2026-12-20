@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.12)
-project(NJEMU_CPS3 VERSION 1.0.1 LANGUAGES C)
+project(NJEMU_CPS3 VERSION 1.0.2 LANGUAGES C)
 
 # NJEMU CPS3: a Capcom CPS-3 emulator for the Sony PSP.
 #
@@ -309,7 +309,7 @@ if(NJEMU_CPS3_PSP)
         ICON_PATH "${PSP_ARTWORK_DIR}/icon_144_80.png"
         # create_pbp_file() forwards TITLE through a shell command.
         TITLE "NJEMU CPS3 ${NJEMU_RELEASE_VERSION}"
-        VERSION "${NJEMU_VERSION_MAJOR}.${NJEMU_VERSION_MINOR}"
+        VERSION "${NJEMU_RELEASE_VERSION}"
         # Request the large user-memory partition.
         MEMSIZE 1
     )
@@ -401,6 +401,18 @@ if(BUILD_TESTING)
         target_compile_options(${name} PRIVATE ${WARNING_OPTIONS})
         add_test(NAME ${name} COMMAND ${name})
     endfunction()
+
+    njemu_cps3_unit_test(cps3_flash_tests src/cps3/cps3_flash.c)
+    target_compile_definitions(cps3_flash_tests PRIVATE DRC_SH2=1)
+    # Exercise the PSP's smaller recompiler rings on the host.
+    njemu_cps3_unit_test(cps3_drc_tests ${CPS3_CORE_SOURCES})
+    target_compile_definitions(cps3_drc_tests PRIVATE DRC_SH2=1 SH2_DRC_SMALL=1)
+    target_compile_options(cps3_drc_tests PRIVATE ${COMMON_FLAGS})
+    target_link_libraries(cps3_drc_tests PRIVATE Threads::Threads)
+    njemu_cps3_unit_test(cps3_video_tests src/cps3/cps3_video.c)
+    target_compile_definitions(cps3_video_tests PRIVATE DRC_SH2=1)
+    target_link_libraries(cps3_video_tests PRIVATE Threads::Threads)
+    set_tests_properties(cps3_video_tests PROPERTIES ENVIRONMENT "CPS3_TEST_RESOLVER=1")
 
     njemu_cps3_unit_test(frame_pacing_tests)
     njemu_cps3_unit_test(game_pacing_defaults_tests)

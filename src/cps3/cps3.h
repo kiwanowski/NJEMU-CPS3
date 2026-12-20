@@ -119,6 +119,8 @@ typedef struct cps3_flash_stats
 	uint32_t bg_used;            /* read ahead and later used */
 	uint32_t bg_waits;           /* needed while still being read */
 	uint32_t bg_failures;
+	uint32_t planned_reads;      /* background reads from the startup list */
+	uint32_t planned_used;       /* those pages later used by graphics */
 	uint32_t resident_pages;     /* 64 KB pages held in memory (pinned + pool) */
 	uint32_t sound_locked;       /* pool pages the sound chip holds (never evicted) */
 	uint32_t total_pages;        /* 64 KB pages of graphics/sound flash */
@@ -161,6 +163,10 @@ uint32_t cps3_drc_pretranslate(const uint32_t *pcs, uint32_t count);
    most max addresses into pcs; and cps3_drc_blocks() saved */
 #define CPS3_DRC_LIST_MAX 8192
 uint32_t cps3_drc_list_load(const char *path, const char *set, uint32_t *pcs, uint32_t max);
+/* Given loaded personal PCs, replace them with a seed if missing or the
+   boot addresses disagree. Returns seed count, or 0 to keep the list. */
+uint32_t cps3_drc_list_seed(const char *path, const char *set, uint32_t *pcs,
+	uint32_t max, uint32_t loaded);
 int cps3_drc_list_save(const char *path, const char *set);
 
 /* EEPROM (NVRAM) contents for persistence */
@@ -295,6 +301,8 @@ typedef struct cps3_profile
 	uint32_t chardma_skipped;   /* character DMA bytes already in place (not decoded) */
 	uint32_t chardma_decoded;   /* character DMA bytes decoded */
 	uint32_t chardma_worker;    /* of those, by the second processor */
+	uint32_t chardma_alt;       /* 8bpp bytes decoded by the main CPU */
+	uint32_t chardma_mixed_worker; /* worker bytes in lists containing 8bpp */
 	uint32_t zoom_strip_frames; /* zoomed frames drawn in strips */
 	uint32_t zoom_full_frames;  /* zoomed frames drawn in the full-screen buffer */
 	uint32_t text_over_frames;  /* frames whose text was drawn over the resolved frame */
@@ -326,6 +334,10 @@ int cps3_flash_is_paged(void);
 /* once the game is loaded: more flash pool pages from what is free, keeping
    keep_free bytes; returns the pages added */
 uint32_t cps3_flash_grow(uint32_t keep_free);
+/* Optional ordered list of graphics pages. Load after growing the pool.
+   The next session uses this session's first touches before older hints. */
+uint32_t cps3_flash_plan_load(const char *path);
+int cps3_flash_plan_save(const char *path);
 const cps3_flash_stats_t *cps3_flash_stats(void);
 
 #endif /* CPS3_H */

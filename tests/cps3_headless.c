@@ -262,6 +262,9 @@ int main(int argc, char **argv)
 	   front end does (on the host: to every page) */
 	if (getenv("CPS3_FLASH_GROW") && cps3_flash_is_paged())
 		fprintf(stderr, "flash pool: %u pages added\n", (unsigned)cps3_flash_grow(1u << 20));
+	if (getenv("CPS3_FLASH_PLAN"))
+		fprintf(stderr, "flash hints: %u loaded\n",
+			(unsigned)cps3_flash_plan_load(getenv("CPS3_FLASH_PLAN")));
 	/* CPS3_DRC_LIST=file: blocks translated before the first frame from
 	   it, and this run's list saved to it at the end (recompiler warm-up);
 	   with CPS3_DRC_AHEAD=n, n of them after each frame instead (as the
@@ -270,6 +273,14 @@ int main(int argc, char **argv)
 		static uint32_t pcs[CPS3_DRC_LIST_MAX];
 		uint32_t n = cps3_drc_list_load(getenv("CPS3_DRC_LIST"), game->name, pcs, CPS3_DRC_LIST_MAX);
 
+		if (getenv("CPS3_DRC_SEED")) {
+			uint32_t seeded = cps3_drc_list_seed(getenv("CPS3_DRC_SEED"), game->name,
+				pcs, CPS3_DRC_LIST_MAX, n);
+			if (seeded) {
+				fprintf(stderr, "drc list: using seed instead of %u saved blocks\n", (unsigned)n);
+				n = seeded;
+			}
+		}
 		if (getenv("CPS3_DRC_AHEAD")) {
 			drc_ahead_per_frame = atoi(getenv("CPS3_DRC_AHEAD"));
 			cps3_drc_ahead_begin(pcs, n);
@@ -366,12 +377,19 @@ int main(int argc, char **argv)
 			fs->faults, fs->evictions, fs->page_reads, fs->bytes_read / 1048576.0, fs->sound_pins);
 		printf("background reads: %u done, %u used, %u waited for, %u failures\n",
 			fs->bg_reads, fs->bg_used, fs->bg_waits, fs->bg_failures);
+		printf("startup pages: %u read, %u used\n", fs->planned_reads, fs->planned_used);
+		if (getenv("CPS3_FLASH_RECORD"))
+			fprintf(stderr, "flash hints: %d saved\n",
+				cps3_flash_plan_save(getenv("CPS3_FLASH_RECORD")));
 	}
 	printf("renderer: text after the resolve in %u frames, zoomed frames %u in strips and %u full-screen; "
 		"character DMA %u KB decoded (%u KB by the second processor), %u KB already in place\n",
 		(unsigned)cps3_profile.text_over_frames, (unsigned)cps3_profile.zoom_strip_frames,
 		(unsigned)cps3_profile.zoom_full_frames, (unsigned)(cps3_profile.chardma_decoded >> 10),
 		(unsigned)(cps3_profile.chardma_worker >> 10), (unsigned)(cps3_profile.chardma_skipped >> 10));
+	if (cps3_profile.chardma_alt)
+		printf("8bpp DMA: %u bytes, worker decoded %u normal bytes in those lists\n",
+			(unsigned)cps3_profile.chardma_alt, (unsigned)cps3_profile.chardma_mixed_worker);
 	if (use_drc) {
 		int t;
 		for (t = 0; t < 2; t++) {
