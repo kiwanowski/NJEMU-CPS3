@@ -24,7 +24,8 @@ CPS3/
 ├── cache/                  # Graphics flash copies (<set>.c3f), written on first launch,
 │                           # and the code each game ran (<set>.drc; <set>.seed.drc ships)
 ├── nvram/                  # EEPROM saves
-├── config/                 # Settings
+├── config/                 # Settings of each game
+├── njemu.ini               # Settings of the program, written on first launch
 ├── game_metadata.cps3      # Game titles for the file browser
 ├── gamelist_cps3.txt       # Supported sets
 └── game_name.ini           # Game to start in builds without menus
@@ -33,8 +34,7 @@ CPS3/
 ## CPU clock
 
 NJEMU CPS3 does not change the CPU clock. Raise the game clock in your
-custom firmware: 333 MHz, or ARK's overclock. At the
-default 222 MHz the games run well below full speed.
+custom firmware: 333 MHz, or ARK's overclock.
 
 ## ROMs
 
@@ -44,7 +44,9 @@ matched by CRC, so merged sets whose SIMM images live in sub-folders work.
 
 The first launch of a game writes `cache/<set>.c3f` (36-64 MB) because the
 PSP cannot hold the whole graphics flash; this takes a while. Later launches
-reuse it. Leave enough free space on the Memory Stick.
+reuse it. Leave enough free space on the Memory Stick. If a game shows wrong
+graphics, delete its file there (a clone uses its parent's): it is then
+written again.
 
 ## Controls
 
