@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 void msg_printf(const char *text, ...) {
@@ -76,9 +77,19 @@ int ui_popup_visible(void) {
 }
 
 void file_browser(void) {
+	static const char *const dirs[] = { "config", "nvram" };
+	char dir[PATH_MAX];
+	size_t i;
+
 	Loop = LOOP_EXEC;
 	if (!path_format(game_dir, sizeof(game_dir), "%sroms", launchDir))
 		return;
+	/* as the browser does: settings and scores could not be saved without */
+	files_begin();
+	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+		if (path_format(dir, sizeof(dir), "%s%s", launchDir, dirs[i]))
+			mkdir(dir, 0777);
+	files_end();
 	// Get the game name from a file called game_name.ini
 	{
 		char path[PATH_MAX];

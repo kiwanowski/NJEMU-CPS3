@@ -22,6 +22,7 @@
 #include "common/platform_driver.h"
 #include "common/runtime_paths.h"
 #include "common/sound.h"
+#include "psp/psp_me.h"
 #include "psp/psp_me_resolve.h"
 #include "psp/psp_sampler.h"
 
@@ -52,11 +53,16 @@ PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
 	Exit Callback
 --------------------------------------------------------*/
 
-/* how long HOME's quit waits for the emulator to leave by itself */
+/* how long HOME's quit waits for the emulator to leave by itself. The time it
+   is at its files does not count, they may have to wait for a sleep to end and
+   for the Memory Stick; the second limit is for all of it. */
 #define EXIT_WAIT_US  (5 * 1000 * 1000)
+#define EXIT_FILES_US (20 * 1000 * 1000)
 #define EXIT_POLL_US  10000
 
 static volatile int exit_leaving;   /* psp_free(): the program is ending */
+static volatile int worker_stopping;    /* psp_stopWorker() is at it */
+static volatile int keeping_awake;      /* psp_keepAwake(): files are in use */
 
 /* HOME's quit: the emulator is asked to leave as through its own menu
    (Loop), which saves the game's EEPROM (nvram/), its settings and the
@@ -65,14 +71,25 @@ static volatile int exit_leaving;   /* psp_free(): the program is ending */
    it is ended here. */
 static int ExitCallback(int arg1, int arg2, void *common)
 {
-	int waited;
+	int waited, in_all;
 
 	(void)arg1;
 	(void)arg2;
 	(void)common;
 
-	Loop = LOOP_EXIT;
-	for (waited = 0; waited < EXIT_WAIT_US && !exit_leaving; waited += EXIT_POLL_US)
+	for (waited = in_all = 0; !exit_leaving && waited < EXIT_WAIT_US &&
+		in_all < EXIT_FILES_US; in_all += EXIT_POLL_US)
+	{
+		/* again and again: a game that has just been started or an error
+		   message that has been closed sets it to something else */
+		Loop = LOOP_EXIT;
+		sceKernelDelayThread(EXIT_POLL_US);
+		if (!keeping_awake)
+			waited += EXIT_POLL_US;
+	}
+	/* a second more, should those have ended just while the Media Engine
+	   is given back */
+	for (waited = 0; waited < 1000 * 1000 && worker_stopping; waited += EXIT_POLL_US)
 		sceKernelDelayThread(EXIT_POLL_US);
 
 	/* a kernel alarm left running would call into unloaded code; the
@@ -87,22 +104,33 @@ static int ExitCallback(int arg1, int arg2, void *common)
 	Power Callback
 --------------------------------------------------------*/
 
+/* The switch's flag is there for as long as it is held, also by who wakes the
+   PSP with it: only a new press counts, and none told together with "resume
+   complete" (if it was one, "suspending" follows). "Suspending" with "resume
+   complete" is the next sleep. */
 static SceKernelCallbackFunction PowerCallback(int unknown, int pwrflags, void *arg)
 {
+	static int was_held;
+	int pressed = (pwrflags & PSP_POWER_CB_POWER_SWITCH) && !was_held;
+
 	(void)unknown;
 	(void)arg;
 
-	if (pwrflags & (PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_SUSPENDING))
-	{
-		if (!Sleep)
-			sound_thread_notify_power_event(1);
-		Sleep = 1;
-	}
+	was_held = (pwrflags & PSP_POWER_CB_POWER_SWITCH) != 0;
+	if (pwrflags & PSP_POWER_CB_SUSPENDING)
+		sleep_count++;
 	if (pwrflags & PSP_POWER_CB_RESUME_COMPLETE)
 	{
 		if (Sleep)
 			sound_thread_notify_power_event(0);
 		Sleep = 0;
+		pressed = 0;
+	}
+	if (pressed || (pwrflags & PSP_POWER_CB_SUSPENDING))
+	{
+		if (!Sleep)
+			sound_thread_notify_power_event(1);
+		Sleep = 1;
 	}
 
 	return 0;
@@ -256,14 +284,59 @@ static const struct cps3_worker *psp_startWorker(void *data, int mode) {
 	return psp_me_resolve_start(mode);
 }
 
+/* Not once the game is being left: it is saved first, and the PSP can only
+   sleep when psp_stopWorker() has given the Media Engine back. */
 static void psp_workerFrame(void *data) {
 	(void)data;
-	psp_me_resolve_frame();
+	if (Loop == LOOP_EXEC)
+		psp_me_resolve_frame();
 }
 
 static void psp_stopWorker(void *data) {
 	(void)data;
+	worker_stopping = 1;
 	psp_me_resolve_stop();
+	worker_stopping = 0;
+}
+
+/* in libpsppower, but not in psppower.h: above 0 from when a sleep is asked for
+   (the switch let go, the battery empty) until the PSP has woken up from it */
+int scePowerIsRequest(void);
+
+#define AWAKE_WAIT_US   (10 * 1000 * 1000)
+#define AWAKE_AGAIN_US  (1000 * 1000)
+#define AWAKE_POLL_US   20000
+
+/* The lock stops only a sleep that has not begun, so the firmware is asked
+   behind it, and one that it knows of comes first. If the switch is locked for
+   the Media Engine, none can begin, and one asked for waits for that lock. The
+   limit is for a sleep that something else has locked; once it was waited for
+   in vain, it is not waited for as long. */
+static void psp_keepAwake(void *data, bool on) {
+	static int limit = AWAKE_WAIT_US;
+	int waited;
+	(void)data;
+
+	keeping_awake = on;
+	if (!on) {
+		scePowerUnlock(0);
+		return;
+	}
+	for (waited = 0; ; waited += AWAKE_POLL_US) {
+		scePowerLock(0);
+		if (psp_me_locked())
+			return;
+		if (scePowerIsRequest() <= 0) {
+			limit = AWAKE_WAIT_US;
+			return;
+		}
+		if (waited >= limit) {
+			limit = AWAKE_AGAIN_US;
+			return;
+		}
+		scePowerUnlock(0);
+		sceKernelDelayThread(AWAKE_POLL_US);
+	}
 }
 
 static const char *psp_workerState(void *data) {
@@ -283,4 +356,5 @@ platform_driver_t platform_psp = {
 	psp_workerFrame,
 	psp_stopWorker,
 	psp_workerState,
+	psp_keepAwake,
 };

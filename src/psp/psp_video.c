@@ -301,6 +301,15 @@ static void psp_waitVsync(void *data) {
 	sceDisplayWaitVblankStart();
 }
 
+static uint32_t psp_refreshCount(void *data, bool *in_vblank)
+{
+	uint32_t count = sceDisplayGetVcount();
+
+	(void)data;
+	*in_vblank = sceDisplayIsVblank() != 0;
+	return count;
+}
+
 /*--------------------------------------------------------
 		Flip Screen
 --------------------------------------------------------*/
@@ -542,6 +551,8 @@ static int psp_readFrame(void *data, int frameIndex, int x, int y,
 
 		if (y + height > SCR_HEIGHT)
 			return 0;
+		/* a frame queued by flipScreenQueued() reaches the screen first */
+		psp_settleQueued(psp, 1);
 		if (sceDisplayGetFrameBuf(&display_frame, &display_pitch, &display_format,
 			PSP_DISPLAY_SETBUF_IMMEDIATE) < 0 ||
 			display_frame == NULL || display_pitch < x + width ||
@@ -1826,4 +1837,5 @@ video_driver_t video_psp = {
 	psp_endFrameAsync,
 	psp_flipScreenQueued,
 	psp_presentDirectTexture,
+	psp_refreshCount,
 };

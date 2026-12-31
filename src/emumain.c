@@ -89,6 +89,7 @@ int machine_screen_type;
 int machine_sound_type;
 
 uint32_t frames_displayed;
+uint32_t frames_late;
 int fatal_error;
 
 char launchDir[PATH_MAX] = {0};
@@ -105,6 +106,8 @@ static int frameskip_counter;
 
 static uint64_t last_skipcount0_time;
 static uint64_t this_frame_base;
+static uint32_t frames_since_flip;		/* emulated, this one included */
+static uint32_t flip_refresh;			/* refresh_count() at the last flip */
 static int warming_up;
 
 static int frames_since_last_fps;
@@ -148,6 +151,7 @@ RECT full_rect = { 0, 0, SCR_WIDTH, SCR_HEIGHT };
 
 volatile int Loop;
 volatile int Sleep;
+volatile int sleep_count;
 
 /******************************************************************************
 	Local Functions
@@ -328,15 +332,31 @@ void autoframeskip_reset(void)
 	Frameskip Table
 --------------------------------------------------------*/
 
+static bool frame_kept;
+
+/* the frame whose update_screen() is due is drawn, whatever the table says */
+void keep_this_frame(void)
+{
+	frame_kept = true;
+}
+
 uint8_t skip_this_frame(void)
 {
-	return skiptable[frameskip][frameskip_counter];
+	return !frame_kept && skiptable[frameskip][frameskip_counter];
 }
 
 
 /*--------------------------------------------------------
 	Screen Update
 --------------------------------------------------------*/
+
+/* always 0 where the driver does not count them: no refresh is then missed */
+static uint32_t refresh_count(bool *in_vblank)
+{
+	*in_vblank = false;
+	return video_driver->refreshCount ?
+		video_driver->refreshCount(video_data, in_vblank) : 0;
+}
 
 void update_screen(void)
 {
@@ -346,7 +366,8 @@ void update_screen(void)
 		set_gamepad_edge_capture(true);
 		gamepad_edges_armed = true;
 	}
-	uint8_t skipped_it = skiptable[frameskip][frameskip_counter];
+	uint8_t skipped_it = skip_this_frame();
+	bool in_vblank;
 
 	if (show_frames_each_second && !option_showfps &&
 		(frames_displayed % 60) == 0)
@@ -382,11 +403,13 @@ void update_screen(void)
 		ui_show_popup(0);
 	}
 
+	frames_since_flip++;
 	if (warming_up)
 	{
 		video_driver->waitVsync(video_data);
 		last_skipcount0_time = ticker_driver->currentUs(ticker_data) - (int)((float)FRAMESKIP_LEVELS * TICKS_PER_FRAME);
 		warming_up = 0;
+		flip_refresh = refresh_count(&in_vblank);
 	}
 
 	if (frameskip_counter == 0)
@@ -404,9 +427,17 @@ void update_screen(void)
 			(int)((float)frameskip_counter * TICKS_PER_FRAME);
 		bool queued_flip = option_vsync == VSYNC_MODE_TRIPLE &&
 			video_driver->flipScreenQueued != NULL;
+		uint32_t refreshes = refresh_count(&in_vblank) - flip_refresh;
+		bool refresh_missed = frame_pacing_refresh_missed(
+			frames_since_flip, refreshes);
 		bool sync_flip = frame_pacing_should_sync_flip(
-			option_speedlimit != 0, option_vsync, curr, target);
+			option_speedlimit != 0, option_vsync, curr, target, refresh_missed);
 		bool scheduler_blocked = sync_flip;
+
+		if (!option_speedlimit &&
+			(option_vsync == VSYNC_MODE_ADAPTIVE || option_vsync == VSYNC_MODE_ON) &&
+			frame_pacing_shown_late(frames_since_flip, refreshes, in_vblank))
+			frames_late++;
 
 		/* With software pacing but no useful VBlank wait, reach the emulation
 		 * deadline before presenting. If VSync is useful, present first: waiting
@@ -425,6 +456,8 @@ void update_screen(void)
 			video_driver->flipScreenQueued(video_data);
 		else
 			video_driver->flipScreen(video_data, sync_flip);
+		flip_refresh = refresh_count(&in_vblank);
+		frames_since_flip = 0;
 		curr = ticker_driver->currentUs(ticker_data);
 
 		/* A synchronous flip blocks until VBlank. Re-sample the clock before
@@ -480,7 +513,64 @@ void update_screen(void)
 		thread_driver->yieldThread();
 	}
 
+	frame_kept = false;
 	frameskip_counter = (frameskip_counter + 1) % FRAMESKIP_LEVELS;
+}
+
+
+/*--------------------------------------------------------
+	Files And Sleep
+--------------------------------------------------------*/
+
+#define FILES_TRIES     20
+#define FILES_RETRY_US  250000
+
+static int files_depth;
+
+/* The program's folder can be opened. stat() fails for a device's root, and
+   opendir() takes some of the firmware's errors for success. */
+static bool launch_dir_there(void)
+{
+	int fd = open(launchDir, O_RDONLY | O_DIRECTORY);
+
+	if (fd < 0)
+		return false;
+	close(fd);
+	return true;
+}
+
+bool files_begin(void)
+{
+	/* the program's folder: not tried yet, never reached so far, reached by
+	   the last call, or by an earlier one only. It is waited for once, also
+	   at the start (the PSP may have slept since the program was loaded). */
+	static enum { FILES_FIRST, FILES_UNKNOWN, FILES_THERE, FILES_GONE } state;
+	int tries;
+	bool there;
+
+	if (files_depth++ == 0 && platform_driver->keepAwake != NULL)
+		platform_driver->keepAwake(platform_data, true);
+
+	there = launch_dir_there();
+	for (tries = 1; !there && (state == FILES_FIRST || state == FILES_THERE) &&
+		tries < FILES_TRIES; tries++)
+	{
+		usleep(FILES_RETRY_US);
+		there = launch_dir_there();
+	}
+	if (there)
+		state = FILES_THERE;
+	else if (state == FILES_THERE)
+		state = FILES_GONE;
+	else if (state == FILES_FIRST)
+		state = FILES_UNKNOWN;
+	return state != FILES_GONE;
+}
+
+void files_end(void)
+{
+	if (--files_depth == 0 && platform_driver->keepAwake != NULL)
+		platform_driver->keepAwake(platform_data, false);
 }
 
 
@@ -493,7 +583,7 @@ void fatalerror(const char *text, ...)
 	va_list arg;
 
 	va_start(arg, text);
-	vsprintf(fatal_error_message, text, arg);
+	vsnprintf(fatal_error_message, sizeof(fatal_error_message), text, arg);
 	va_end(arg);
 
 	fatal_error = 1;
@@ -511,7 +601,7 @@ void show_fatal_error(void)
 	{
 		int sx, sy, ex, ey;
 		int width = uifont_get_string_width(fatal_error_message);
-		int update = 1;
+		int update = 1, shown = 0;
 
 		sx = (SCR_WIDTH - width) >> 1;
 		sy = (SCR_HEIGHT - FONTSIZE) >> 1;
@@ -524,13 +614,24 @@ void show_fatal_error(void)
 		{
 			if (update)
 			{
+				video_driver->beginFrame(video_data);
 				show_background();
 				uifont_print_shadow(8, 5, UI_COLOR(UI_PAL_TITLE), TEXT(FATAL_ERROR));
 				draw_dialog(sx - FONTSIZE/2, sy - FONTSIZE/2, ex + FONTSIZE/2, ey + FONTSIZE/2);
 				uifont_print_shadow_center(sy, UI_COLOR(UI_PAL_SELECT), fatal_error_message);
 
 				update = draw_battery_status(1);
+				video_driver->endFrame(video_data);
 				video_driver->flipScreen(video_data, 1);
+
+				/* the game's buttons must not close it: neither one pressed
+				   within a second nor one still held then */
+				if (!shown)
+				{
+					for (; shown < 60 && Loop != LOOP_EXIT; shown++)
+						video_driver->waitVsync(video_data);
+					pad_wait_clear();
+				}
 			}
 			else
 			{
@@ -578,28 +679,29 @@ void save_snapshot(void)
 	char path[PATH_MAX];
 
 	sound_mute(1);
+	files_begin();
 	make_dirs(screenshotDir);
 
 	if (snap_no == -1)
-	{
 		snap_no = 1;
 
-		while (1)
+	/* a free number, looked for every time: if older pictures were deleted, there
+	   are gaps between the others */
+	while (path_format(path, sizeof(path), "%s/%s_%02d.png", screenshotDir, game_name, snap_no))
+	{
+		int fd = open(path, O_RDONLY);
+
+		if (fd < 0)
 		{
-			int fd;
-			if (!path_format(path, sizeof(path), "%s/%s_%02d.png", screenshotDir, game_name, snap_no)) goto done;
-			fd = open(path, O_RDONLY);
-			if (fd < 0) break;
-			close(fd);
-			snap_no++;
+			if (save_png(path))
+				ui_popup(TEXT(SNAPSHOT_SAVED_AS_x_PNG), game_name, snap_no++);
+			break;
 		}
+		close(fd);
+		snap_no++;
 	}
 
-	if (!path_format(path, sizeof(path), "%s/%s_%02d.png", screenshotDir, game_name, snap_no)) goto done;
-	if (save_png(path))
-		ui_popup(TEXT(SNAPSHOT_SAVED_AS_x_PNG), game_name, snap_no++);
-
-done:
+	files_end();
 	sound_mute(0);
 }
 

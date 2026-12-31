@@ -5,10 +5,11 @@
 #include <stdint.h>
 
 /* the ME taken from the firmware and started; 1 if it answers. Its code must be built -G0, use no syscalls and no
-   VFPU, and write only memory the main CPU leaves alone until the job is done. */
+   VFPU, and write only memory the main CPU leaves alone until the job is done. A sleep asked for comes first: this
+   waits until the PSP has woken up, or 3 s if it doesn't sleep. */
 int psp_me_start(void);
 
-/* the same worker as a thread of the main CPU's, below the caller's priority (for PPSSPP, which doesn't run the ME) */
+/* the same worker as a thread of the main CPU's, below the caller's priority (for a PPSSPP that doesn't run the ME) */
 int psp_me_start_thread(void);
 
 /* f(arg) run on the ME; 0 if the ME isn't ours. The main CPU's data cache is written back first. */
@@ -19,14 +20,17 @@ int psp_me_wait(uint32_t us);
 
 /* the ME stopped; with firmware_back, the firmware's own ME code started again and called once: how long that took
    in microseconds; -1 if its code didn't start, and as psp_me_fw_call if it didn't answer. Only after an answer is
-   the power switch let go: the firmware's sleep waits on that code */
+   the power switch let go: the firmware's sleep waits on that code. Where there was none (PPSSPP), the ME stays in
+   reset and the switch is let go at once */
 int psp_me_stop(int firmware_back);
 
-/* at a frame's end: a sleep asked for gives the ME back to the firmware and, once its code answers, lets the PSP
-   sleep (otherwise the switch stays held off); after waking the ME is taken again. 1 if the ME is ours after it. */
+/* at a frame's end, and often while no frames are made: a sleep asked for gives the ME back to the firmware and, once
+   its code answers, lets the PSP sleep (otherwise the switch stays held off); after waking, or if the PSP doesn't
+   sleep in 3 s, the ME is taken again. 1 if the ME is ours after it. */
 int psp_me_frame(void);
 
 int psp_me_ours(void);
+int psp_me_locked(void);        /* the power switch is locked for the ME: no sleep can begin */
 int psp_me_sleep_asked(void);   /* psp_me_frame will give the ME back for a sleep */
 void psp_me_hold(void);         /* the ME held in reset, our code off it (an exit whose give-back didn't end) */
 
@@ -38,7 +42,7 @@ void psp_me_fw_words(uint32_t out[24]);
 
 /* what was found of the firmware's ME sleep: its routines, where it saves the ME's memory (two names each for the
    address and size getters: their first words and answers), its start code's image address and first word, and
-   how the last halt (0, -1 busy, -2 no answer) and resume (0, -1) went */
+   how the last halt (0, -1 busy, -2 no answer) and resume (0, -1, 1 no code to start) went */
 typedef struct {
     uint32_t found, to_other, ddr_flush, getter_at[4], getter_code[4][4], getter_gave[4], getter_ok[4];
     uint32_t save_at, save_size, pair, can_halt, boot_hi, boot_lo, image_at, image_word, avc;

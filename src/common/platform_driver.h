@@ -41,12 +41,16 @@ typedef struct platform_driver
 	 * thread of the main CPU's (for emulators that lack it). NULL when it
 	 * cannot be had; state says why, or how it runs. */
 	const struct cps3_worker *(*startWorker)(void *data, int mode);
-	/* once a frame (the processor given back for a sleep, taken again
-	 * after it) */
+	/* once a frame, in the game and in its menus, and while a sleep is
+	 * waited for (the processor given back for it, taken again after it) */
 	void (*workerFrame)(void *data);
 	/* gives the processor back */
 	void (*stopWorker)(void *data);
 	const char *(*workerState)(void *data);
+	/* Optional: on, the device does not go to sleep until the call with off.
+	 * A sleep that has been asked for before comes first. Not nested: see
+	 * files_begin() in emulator_runtime.h. */
+	void (*keepAwake)(void *data, bool on);
 
 } platform_driver_t;
 

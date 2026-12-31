@@ -87,7 +87,8 @@ if(SH2_TRANSLATOR_O2)
     set_property(SOURCE src/cpu/sh2/compiler.c APPEND PROPERTY COMPILE_OPTIONS
         -O2 -fno-unroll-loops)
 endif()
-set_property(SOURCE ${CPS3_SH2_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+set_property(SOURCE ${CPS3_SH2_SOURCES} src/cpu/sh2/mame/sh2dasm.c
+    APPEND PROPERTY COMPILE_OPTIONS
     -Wno-error -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function
     -Wno-unused-variable -Wno-unused-but-set-variable -Wno-null-dereference
     -Wno-missing-field-initializers -Wno-implicit-fallthrough -Wno-unused-label
@@ -268,7 +269,6 @@ if(NJEMU_CPS3_PSP)
     set_source_files_properties(
         src/common/zip_archive.c
         src/common/png.c
-        src/common/filer.c
         PROPERTIES
         INCLUDE_DIRECTORIES "${MINIZ_INCLUDE_DIRS}"
         COMPILE_DEFINITIONS "${MINIZ_COMPILE_DEFINITIONS}"
@@ -313,6 +313,29 @@ if(NJEMU_CPS3_PSP)
         # Request the large user-memory partition.
         MEMSIZE 1
     )
+
+    # The recompiler's tests for the MIPS back end, only when asked for: see
+    # src/psp/psp_sh2_tests.c. ARGUMENT is the one the test is run with.
+    function(njemu_psp_sh2_test name title argument)
+        add_executable(${name} EXCLUDE_FROM_ALL
+            tests/${name}.c src/psp/psp_sh2_tests.c src/psp/psp_jit.c ${ARGN})
+        set_property(SOURCE tests/${name}.c
+            APPEND PROPERTY COMPILE_DEFINITIONS main=sh2_test_main)
+        target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_compile_options(${name} PRIVATE ${COMMON_FLAGS} ${WARNING_OPTIONS})
+        target_compile_definitions(${name} PRIVATE DRC_SH2=1 SH2_DRC_SMALL=1
+            SH2_TEST_NAME="${name}" SH2_TEST_ARGUMENT="${argument}")
+        target_link_libraries(${name} PRIVATE pspdebug pspdisplay pspge)
+        set_target_properties(${name} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/${name}")
+        create_pbp_file(TARGET ${name} TITLE "${title}" MEMSIZE 1)
+    endfunction()
+    njemu_psp_sh2_test(sh2_random_tests "SH-2 random programs" "-v"
+        src/cpu/sh2/mame/sh2dasm.c ${CPS3_SH2_SOURCES})
+    njemu_psp_sh2_test(cps3_drc_tests "SH-2 recompiler tests" ""
+        ${CPS3_CORE_SOURCES})
+    njemu_psp_sh2_test(cps3_ram_code_tests "SH-2 code in RAM" "300"
+        src/cpu/sh2/mame/sh2dasm.c ${CPS3_CORE_SOURCES})
 
     # --------------------------------------------------------------------------
     # Runtime layout
@@ -404,11 +427,19 @@ if(BUILD_TESTING)
 
     njemu_cps3_unit_test(cps3_flash_tests src/cps3/cps3_flash.c)
     target_compile_definitions(cps3_flash_tests PRIVATE DRC_SH2=1)
-    # Exercise the PSP's smaller recompiler rings on the host.
+    # The recompiler: directed tests; random code in RAM that changes all the
+    # time; random programs. The last two compare it with the interpreter.
     njemu_cps3_unit_test(cps3_drc_tests ${CPS3_CORE_SOURCES})
-    target_compile_definitions(cps3_drc_tests PRIVATE DRC_SH2=1 SH2_DRC_SMALL=1)
-    target_compile_options(cps3_drc_tests PRIVATE ${COMMON_FLAGS})
-    target_link_libraries(cps3_drc_tests PRIVATE Threads::Threads)
+    njemu_cps3_unit_test(cps3_ram_code_tests src/cpu/sh2/mame/sh2dasm.c ${CPS3_CORE_SOURCES})
+    njemu_cps3_unit_test(sh2_random_tests src/cpu/sh2/mame/sh2dasm.c ${CPS3_SH2_SOURCES})
+    foreach(_test cps3_drc_tests cps3_ram_code_tests sh2_random_tests)
+        # Exercise the PSP's smaller recompiler rings on the host.
+        target_compile_definitions(${_test} PRIVATE DRC_SH2=1 SH2_DRC_SMALL=1)
+        target_compile_options(${_test} PRIVATE ${COMMON_FLAGS})
+        target_link_libraries(${_test} PRIVATE Threads::Threads)
+        # Wrong code may never end.
+        set_tests_properties(${_test} PROPERTIES TIMEOUT 300)
+    endforeach()
     njemu_cps3_unit_test(cps3_video_tests src/cps3/cps3_video.c)
     target_compile_definitions(cps3_video_tests PRIVATE DRC_SH2=1)
     target_link_libraries(cps3_video_tests PRIVATE Threads::Threads)
@@ -423,6 +454,22 @@ if(BUILD_TESTING)
     njemu_cps3_unit_test(menu_section_rules_tests)
     njemu_cps3_unit_test(ui_text_tests src/common/ui_text.c)
     njemu_cps3_unit_test(ui_utf8_tests src/common/ui_utf8.c)
+    njemu_cps3_unit_test(ui_draw_tests src/common/ui_draw.c src/common/ui_draw_driver.c
+        src/common/ui_layout.c src/common/ui_utf8.c src/common/video_driver.c
+        src/common/font/ascii_14p.c src/common/font/bshadow.c src/common/font/font_s.c
+        src/common/font/graphic.c src/common/font/latin1_14.c
+        src/common/icon/cps_l.c src/common/icon/cps_s.c src/common/icon/menu_extra.c)
+    njemu_cps3_unit_test(filer_tests src/common/ui_text.c)
+    target_compile_definitions(filer_tests PRIVATE GUI VERSION_STR="test")
+    njemu_cps3_unit_test(config_tests)
+    target_compile_definitions(config_tests PRIVATE GUI VERSION_STR="test")
+    njemu_cps3_unit_test(snapshot_tests src/common/ui_text.c)
+    target_compile_definitions(snapshot_tests PRIVATE GUI PLATFORM_STR="test"
+        TARGET_STR="test" VERSION_STR="test")
+    njemu_cps3_unit_test(cps3_saving_tests src/common/platform_memory_info.c src/common/ui_text.c)
+    target_compile_definitions(cps3_saving_tests PRIVATE GUI PLATFORM_STR="test"
+        TARGET_STR="test" VERSION_STR="test" NJEMU_SOUND_THREAD_PRIORITY=1)
+    njemu_cps3_unit_test(loadrom_tests src/common/loadrom.c src/common/ui_text.c)
     njemu_cps3_unit_test(platform_memory_info_tests src/common/platform_memory_info.c)
     njemu_cps3_unit_test(memory_plan_tests src/common/memory_plan.c src/common/platform_memory_info.c)
     njemu_cps3_unit_test(input_state_tests src/common/input_state.c)
@@ -438,15 +485,20 @@ if(BUILD_TESTING)
         COMMAND game_metadata_reader_tests "${GAME_METADATA_OUTPUT}")
 
     if(TARGET miniz::miniz)
-        njemu_cps3_unit_test(zip_archive_tests src/common/zip_archive.c)
+        njemu_cps3_unit_test(zip_archive_tests)
         target_include_directories(zip_archive_tests PRIVATE ${MINIZ_INCLUDE_DIRS})
         target_compile_definitions(zip_archive_tests PRIVATE
             ${MINIZ_COMPILE_DEFINITIONS}
             TEST_ZIP_ARCHIVE_PATH="${CMAKE_CURRENT_BINARY_DIR}/zip_archive_tests.zip"
             TEST_ZIP_DIRECTORY="${CMAKE_CURRENT_BINARY_DIR}")
         target_link_libraries(zip_archive_tests PRIVATE "$<LINK_ONLY:${NJEMU_MINIZ_TARGET}>")
+        njemu_cps3_unit_test(png_tests src/common/ui_text.c)
+        target_include_directories(png_tests PRIVATE ${MINIZ_INCLUDE_DIRS})
+        target_compile_definitions(png_tests PRIVATE ${MINIZ_COMPILE_DEFINITIONS}
+            GUI PLATFORM_STR="test" TARGET_STR="test" VERSION_STR="test")
+        target_link_libraries(png_tests PRIVATE "$<LINK_ONLY:${NJEMU_MINIZ_TARGET}>")
     else()
-        message(STATUS "miniz not found: skipping zip_archive_tests")
+        message(STATUS "miniz not found: skipping zip_archive_tests and png_tests")
     endif()
 
     # Host tool self-tests and source validation.

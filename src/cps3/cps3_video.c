@@ -35,12 +35,14 @@ static int gfx_width, gfx_height, gfx_max_x, gfx_max_y;
 /* area of the index buffer known to be zero (cleared during the resolve) */
 static int clean_w, clean_h;
 
-/* Strip rendering (1:1 screens): the sprite list is recorded once, then
-   replayed for each band of STRIP_ROWS lines. Strips draw directly to the
-   framebuffer unless blending, zoom or variant M needs palette indexes.
-   Those strips use a small index buffer and are resolved right away. Every
-   pixel receives the same draws in the same order as with the full-screen
-   buffer, so the output is identical; only the memory traffic changes. */
+/* Strip rendering: the sprite list is recorded once, then drawn some lines
+   at a time. Where nothing blends, it goes directly into the framebuffer.
+   Blending, zoom and variant M need palette indexes: they are drawn in
+   strips of STRIP_ROWS lines into a small index buffer, resolved right
+   away. Every pixel receives the same draws in the same order as with the
+   full-screen buffer, less those that an opaque tile then covers
+   (strip_plan()), so the output is identical; only the memory traffic and
+   the work done twice change. */
 #define STRIP_ROWS_MIN 2
 #define STRIP_ROWS_MAX 8
 #define STRIP_PITCH    (16 + 512 + 16)       /* columns -16..527, see draw_tilemap */
@@ -55,6 +57,13 @@ static int strip_shift = 2;
    area): gfx_width + 16 for 1:1 frames */
 static int strip_pitch = STRIP_PITCH, strip_end = CPS3_SCREEN_WIDTH + 16;
 #define STRIP_ROWS     (1 << strip_shift)
+/* The commands are sorted into bands of 8 lines, and the two processors
+   share the frame out in bands. One with no blending is drawn as a single
+   strip (its 16-bit lines take no more cache than a strip of indexes),
+   others strip by strip. */
+#define BAND_SHIFT     3
+#define BAND_ROWS      (1 << BAND_SHIFT)
+#define BAND_STRIPS    (BAND_ROWS >> strip_shift)
 /* who draws and resolves the strips: see cps3_set_resolve_variant() */
 enum { RESOLVE_A, RESOLVE_M, RESOLVE_S, RESOLVE_VARIANTS };
 static int resolve_variant = RESOLVE_A;
@@ -78,6 +87,53 @@ typedef struct draw_target {
 static draw_target_t main_target;
 static uint8_t needs_index[MAX_STRIPS];
 
+/* A tilemap's registers as the strips use them, worked out once a frame. */
+enum { MAP_OFF, MAP_PLAIN, MAP_LINESCROLL };
+typedef struct map_layer {
+	uint32_t base;          /* the map in sprite RAM, in bytes */
+	uint32_t lines;         /* its line scroll table, in 32-bit words */
+	uint16_t scrollx, scrolly;      /* map position of the screen's first pixel */
+	uint16_t kind;
+} map_layer_t;
+static map_layer_t map_layers[4];
+
+/* One row of a tilemap's 64 tiles, each decoded when a strip first shows it
+   and kept for the others the row crosses. In the masks, bit 31 of the first
+   word is column 0. */
+#define MAP_COLUMNS 64
+typedef struct map_row {
+	uint32_t key;           /* the row's bytes in sprite RAM | 1, 0: none */
+	uint32_t known[2];      /* columns decoded */
+	uint32_t drawn[2];      /* columns whose tile has a pixel */
+	uint32_t opaque[2];     /* columns whose tile has no clear pixel */
+	uint32_t pad;
+	struct {
+		uint32_t tile;  /* character RAM offset | flips (1: x, 2: y) */
+		uint32_t pal;
+	} at[MAP_COLUMNS];
+	uint32_t cls[MAP_COLUMNS];      /* row classes, top line first */
+} map_row_t;
+
+/* lines of such a row that a strip draws, with one horizontal scroll */
+typedef struct map_part {
+	const map_row_t *row;
+	uint32_t columns;       /* those to draw; bit 31: the leftmost on the screen */
+	uint32_t opaque;        /* of these, the ones without a clear pixel on the lines */
+	uint8_t col, xoff;      /* that column, and its pixels left of the screen */
+	uint8_t y, sub, rows;   /* first screen line, its line in the row, count */
+} map_part_t;
+
+/* What strip_plan() works out for the strip being drawn. Each processor has
+   its own, on cache lines of its own. */
+#define PLAN_MAX  256
+#define PLAN_MAPS 32
+typedef struct __attribute__((aligned(CPS3_CACHE_LINE))) strip_state {
+	uintptr_t plan[PLAN_MAX];       /* draw_cmd_t, or map_part_t | 1; front first */
+	map_part_t parts[PLAN_MAPS];
+	map_row_t rows[4][2];           /* by tilemap and odd or even row */
+} strip_state_t;
+static strip_state_t main_strip, worker_strip_state;
+
 /* recorded draw of the sprite list in strips */
 enum {
 	CMD_TILE_ZOOM = 0,
@@ -93,7 +149,7 @@ typedef struct draw_cmd
 {
 	union {
 		struct { int32_t scalex, scaley; } zoom;
-		struct { uint32_t palv, cls; } fast;
+		struct { uint32_t palv, cls; } fast;   /* cls: top line first */
 	} u;
 	int16_t sx, sy;         /* tilemaps: first line, line count */
 	uint16_t code;          /* masked tile index or tilemap number */
@@ -104,7 +160,7 @@ static draw_cmd_t *cmds;
 static uint32_t cmd_count, cmd_cap;
 static uint16_t *bucket_items;
 static uint32_t bucket_cap;
-static uint32_t bucket_start[MAX_STRIPS + 1];
+static uint32_t bucket_start[MAX_STRIPS + 1];     /* by band */
 static int recording;
 
 /* precomputed (16 << 16) / n for n = 1..131: removes hardware divides from
@@ -134,6 +190,8 @@ typedef struct text_cell {
 } text_cell_t;
 static text_cell_t text_cells[TEXT_CELLS_MAX];
 static uint16_t text_row_start[TEXT_ROWS + 1];  /* row r: start[r]..start[r+1]-1 */
+static uint32_t text_filled[TEXT_ROWS];         /* 16-pixel screen columns that opaque
+                                                   cells fill; bit 31: the leftmost */
 static int text_in_strips;                      /* this frame's text: in the strips */
 static uint64_t text_strip_us;                  /* main CPU's draw_text() time */
 
@@ -145,22 +203,38 @@ static uint64_t text_strip_us;                  /* main CPU's draw_text() time *
 #define ROW_ALL_OPAQUE  0xaaaaaaaau
 #define CRAM_TILES  (CPS3_CRAM_SIZE >> 8)
 
-/* Group hot drawing functions and keep leaf row blitters and resolvers
-   out of line and cache-line aligned on the PSP. Both processors run
-   these routines, using their own target and stack. */
+/* Hot drawing functions are grouped on the PSP, in one section what draws
+   unblended strips straight into the frame and in another what goes through
+   palette indexes, each small enough to stay in the 16 KB instruction
+   cache. Leaf row blitters and resolvers are out of line and cache-line
+   aligned. Both processors run these routines, using their own target and
+   stack. */
 #ifdef __PSP__
 #define CPS3_STRIP_CODE     __attribute__((section(".text.cps3_strip")))
-#define CPS3_STRIP_NOINLINE __attribute__((noinline, section(".text.cps3_strip")))
+#define CPS3_STRIP_NOINLINE __attribute__((noinline, noclone, section(".text.cps3_strip")))
+#define CPS3_INDEX_CODE     __attribute__((section(".text.cps3_index")))
+#define CPS3_INDEX_NOINLINE __attribute__((noinline, noclone, section(".text.cps3_index")))
 #define CPS3_ME_CODE        __attribute__((section(".text.cps3_me")))
-#define CPS3_LEAF_ATTR      __attribute__((noinline, aligned(64), section(".text.cps3_strip")))
+#define CPS3_STRIP_LEAF     __attribute__((noinline, noclone, aligned(64), section(".text.cps3_strip")))
+#define CPS3_INDEX_LEAF     __attribute__((noinline, noclone, aligned(64), section(".text.cps3_index")))
 #define CPS3_COLD_LEAF_ATTR __attribute__((noinline, aligned(64)))
+/* keep the written order: scheduling before register allocation hoists all
+   of an unrolled loop's loads, and the call then saves six registers */
+#define CPS3_IN_ORDER       __attribute__((optimize("no-schedule-insns")))
+/* 'v' is worked out here, not moved into a branch that uses it */
+#define CPS3_KEEP_HERE(v)   __asm__ volatile("" : "+r"(v))
 #define CPS3_NOINLINE       __attribute__((noinline))
 #else
 #define CPS3_STRIP_CODE
 #define CPS3_STRIP_NOINLINE
+#define CPS3_INDEX_CODE
+#define CPS3_INDEX_NOINLINE
 #define CPS3_ME_CODE
-#define CPS3_LEAF_ATTR      inline
+#define CPS3_STRIP_LEAF     inline
+#define CPS3_INDEX_LEAF     inline
 #define CPS3_COLD_LEAF_ATTR inline
+#define CPS3_IN_ORDER
+#define CPS3_KEEP_HERE(v)   ((void)0)
 #define CPS3_NOINLINE
 #endif
 /* on cache lines of its own: the second processor writes classes too */
@@ -297,7 +371,42 @@ static inline uint32_t spr32(const uint8_t *base, uint32_t index)
 	return be16_rd32(base, (index * 4) & (CPS3_SPR_SIZE - 1));
 }
 
+/* A tile's pixels, or for the maps and the row scroll (below 0x200) that
+   text_record() has listed what they hold. 0: written since. */
+enum { SS_KNOWN = 0x80, SS_BLANK = SS_KNOWN, SS_MIXED, SS_OPAQUE };
 uint8_t cps3_ss_tile_state[0x10000 / 64];
+
+/* A text tile's row: 4-bit pens in logical bytes 1, 3, 5 and 7, low nibble
+   first. Returned are pixels 0, 1, 4, 5, 2, 3, 6 and 7, from bit 0 up. */
+static inline uint32_t text_pens(const uint8_t *row)
+{
+#if CPU_IS_LE
+	/* they are host bytes 0, 2, 4 and 6 */
+	const uint32_t *w = (const uint32_t *)row;
+
+	return (w[0] & 0x00ff00ffu) | ((w[1] & 0x00ff00ffu) << 8);
+#else
+	return row[MEM_BE2(1)] | ((uint32_t)row[MEM_BE2(5)] << 8) |
+		((uint32_t)row[MEM_BE2(3)] << 16) | ((uint32_t)row[MEM_BE2(7)] << 24);
+#endif
+}
+
+static CPS3_NOINLINE uint8_t ss_tile_classify(uint32_t code)
+{
+	const uint8_t *src = cps3.ss + code * 64;
+	uint32_t any = 0, solid = 0x88888888u;
+	int i;
+
+	for (i = 0; i < 64; i += 8) {
+		uint32_t pens = text_pens(src + i);
+
+		any |= pens;
+		/* a pen's top bit is set here if the pen is not 0 */
+		solid &= pens | ((pens & 0x77777777u) + 0x77777777u);
+	}
+	return cps3_ss_tile_state[code] = !any ? SS_BLANK :
+		solid == 0x88888888u ? SS_OPAQUE : SS_MIXED;
+}
 
 /* SS layer: 8x8 4bpp tiles drawn straight onto the output */
 static void drawgfx_ss(uint16_t *out, int pitch, uint32_t code, uint32_t pal,
@@ -311,19 +420,11 @@ static void drawgfx_ss(uint16_t *out, int pitch, uint32_t code, uint32_t pal,
 	if (x > gfx_width - 8 || y > gfx_height - 8 || x < 0)
 		return;
 
+	/* most text cells hold a blank tile: remember which tiles are */
+	i = cps3_ss_tile_state[code & 0x3ff];
+	if ((i ? i : ss_tile_classify(code & 0x3ff)) == SS_BLANK)
+		return;
 	src = cps3.ss + code * 64;
-	if (cps3_ss_tile_state[code & 0x3ff] != 2) {
-		/* most text cells hold a blank tile: remember which tiles are */
-		if (cps3_ss_tile_state[code & 0x3ff] == 0) {
-			uint32_t any = 0;
-			for (i = 0; i < 64; i += 8)
-				any |= src[i + MEM_BE2(1)] | src[i + MEM_BE2(3)] |
-					src[i + MEM_BE2(5)] | src[i + MEM_BE2(7)];
-			cps3_ss_tile_state[code & 0x3ff] = any ? 2 : 1;
-		}
-		if (cps3_ss_tile_state[code & 0x3ff] == 1)
-			return;
-	}
 	color = cps3.pal_conv + ((pal << 4) & (CPS3_PAL_ENTRIES - 1));
 	dst = out + y * pitch + x;
 	step = pitch;
@@ -439,10 +540,19 @@ static inline uint32_t cram_tile_class(uint32_t tile)
 	return cls ? cls : cram_classify(tile);
 }
 
+/* a tile's row classes in the order a vertically flipped tile shows them */
+static inline uint32_t row_classes_flipped(uint32_t cls)
+{
+	cls = (cls >> 16) | (cls << 16);
+	cls = ((cls >> 8) & 0x00ff00ffu) | ((cls & 0x00ff00ffu) << 8);
+	cls = ((cls >> 4) & 0x0f0f0f0fu) | ((cls & 0x0f0f0f0fu) << 4);
+	return ((cls >> 2) & 0x33333333u) | ((cls & 0x33333333u) << 2);
+}
+
 /* 16-pixel opaque row of a 16-byte aligned character RAM tile: 4 word loads
    on LE (BE16 byte layout: byte0=px1, byte1=px0, byte2=px3, byte3=px2).
    Non-flipped is ~90% of calls, so keep it first as a leaf with zero spills. */
-static CPS3_LEAF_ATTR void draw_row16_opaque(uint32_t *dst, const uint8_t *row,
+static CPS3_INDEX_LEAF void draw_row16_opaque(uint32_t *dst, const uint8_t *row,
 	uint32_t pal, int flipx)
 {
 #if CPU_IS_LE
@@ -503,7 +613,7 @@ static CPS3_LEAF_ATTR void draw_row16_opaque(uint32_t *dst, const uint8_t *row,
    one call for ROW_ALL_OPAQUE tiles (the common case in draw_tilemap and
    draw_tile_1x1), amortizing call/flipx/loop overhead across the 4-line strip.
    ctrl = (rows << 2) | (flipy ? 2 : 0) | (flipx ? 1 : 0). */
-static CPS3_LEAF_ATTR void draw_rows16_opaque(uint32_t *dst, const uint8_t *row,
+static CPS3_INDEX_LEAF void draw_rows16_opaque(uint32_t *dst, const uint8_t *row,
 	uint32_t pal, uint32_t ctrl, int pitch)
 {
 	int rows = (int)(ctrl >> 2);
@@ -570,7 +680,7 @@ static CPS3_LEAF_ATTR void draw_rows16_opaque(uint32_t *dst, const uint8_t *row,
 
 /* 16-pixel mixed row: 4-pixel word loads with 4-pixel all-zero skip
    (~35% of mixed words are all-zero). Keeps code compact for PSP I-cache. */
-static CPS3_LEAF_ATTR void draw_row16_mixed(uint32_t *restrict dst,
+static CPS3_INDEX_LEAF void draw_row16_mixed(uint32_t *restrict dst,
 	const uint8_t *restrict row, uint32_t pal, int flipx)
 {
 #if CPU_IS_LE
@@ -637,31 +747,103 @@ static inline uint16_t rgb_pen(uintptr_t palette, uint8_t pen)
 	return *(const uint16_t *)((palette | pen) << 1);
 }
 
-static CPS3_LEAF_ATTR void rgb_draw_rows16_opaque(uint16_t *restrict dst, const uint8_t *row,
+/* the same for the text layer's 4-bit pens: 'p' is the address of any of the
+   palette's 16 colours */
+static inline uintptr_t rgb_text_addr(uintptr_t p, uint32_t pen)
+{
+#ifdef __PSP__
+	__asm__("ins %0, %1, 1, 4" : "+r"(p) : "r"(pen));
+	return p;
+#else
+	return (p & ~(uintptr_t)0x1e) | (uintptr_t)(pen << 1);
+#endif
+}
+
+#if CPU_IS_LE
+/* The address of a colour, from the address 'p' of any colour in the same
+   group of 256: the low byte of 'pens' replaces the last pen (one Allegrex
+   `ins`, instead of masking, OR and shift for every pixel). */
+static inline uintptr_t rgb_pen_addr(uintptr_t p, uint32_t pens)
+{
+#ifdef __PSP__
+	__asm__("ins %0, %1, 1, 8" : "+r"(p) : "r"(pens));
+	return p;
+#else
+	return (p & ~(uintptr_t)0x1fe) | ((uintptr_t)(pens & 0xffu) << 1);
+#endif
+}
+
+/* four opaque pixels from a character RAM word (BE16 layout: byte 1, 0, 3, 2).
+   'low' holds the palette's low byte four times: ORed into the word, it
+   does the OR of all four pens at once. 'p' is overwritten pen by pen, and
+   each colour is stored after the next one's address is worked out. */
+#define RGB_OPAQUE4(d0, d1, d2, d3, word) do { \
+		uint32_t v_ = (word) | low; \
+		uint16_t c0_, c1_, c2_, c3_; \
+		p = rgb_pen_addr(p, v_); \
+		c1_ = *(const uint16_t *)p; \
+		p = rgb_pen_addr(p, v_ >> 8); \
+		c0_ = *(const uint16_t *)p; \
+		p = rgb_pen_addr(p, v_ >> 16); \
+		dst[d1] = c1_; \
+		c3_ = *(const uint16_t *)p; \
+		p = rgb_pen_addr(p, v_ >> 24); \
+		dst[d0] = c0_; \
+		c2_ = *(const uint16_t *)p; \
+		dst[d3] = c3_; \
+		dst[d2] = c2_; \
+	} while (0)
+#endif
+
+static CPS3_STRIP_LEAF CPS3_IN_ORDER void rgb_draw_rows16_opaque(uint16_t *restrict dst, const uint8_t *row,
 	uint32_t pal, uint32_t ctrl, int pitch)
 {
-	uintptr_t palette = rgb_palette(pal);
 	int rows = (int)(ctrl >> 2);
 	int step = (ctrl & 2) ? -16 : 16;
-	int x;
+#if CPU_IS_LE
+	uintptr_t p = (uintptr_t)(cps3.pal_conv + pal);
+	uint32_t low = pal & 0xffu;
 
+	low |= low << 8;
+	low |= low << 16;
 	if (!(ctrl & 1)) {
 		do {
-#pragma GCC unroll 16
-			for (x = 0; x < 16; x++)
-				dst[x] = rgb_pen(palette, row[MEM_BE2(x)]);
+			const uint32_t *w = (const uint32_t *)row;
+			uint32_t a = w[0], b = w[1];
+			RGB_OPAQUE4(0, 1, 2, 3, a);
+			a = w[2];
+			RGB_OPAQUE4(4, 5, 6, 7, b);
+			b = w[3];
+			RGB_OPAQUE4(8, 9, 10, 11, a);
+			RGB_OPAQUE4(12, 13, 14, 15, b);
 			dst += pitch;
 			row += step;
 		} while (--rows);
 	} else {
 		do {
-#pragma GCC unroll 16
-			for (x = 0; x < 16; x++)
-				dst[15 - x] = rgb_pen(palette, row[MEM_BE2(x)]);
+			const uint32_t *w = (const uint32_t *)row;
+			uint32_t a = w[0], b = w[1];
+			RGB_OPAQUE4(15, 14, 13, 12, a);
+			a = w[2];
+			RGB_OPAQUE4(11, 10, 9, 8, b);
+			b = w[3];
+			RGB_OPAQUE4(7, 6, 5, 4, a);
+			RGB_OPAQUE4(3, 2, 1, 0, b);
 			dst += pitch;
 			row += step;
 		} while (--rows);
 	}
+#else
+	uintptr_t palette = rgb_palette(pal);
+	int flip = (ctrl & 1) ? 15 : 0, x;
+
+	do {
+		for (x = 0; x < 16; x++)
+			dst[x ^ flip] = rgb_pen(palette, row[MEM_BE2(x)]);
+		dst += pitch;
+		row += step;
+	} while (--rows);
+#endif
 }
 
 static inline void rgb_draw_row16_opaque(uint16_t *dst, const uint8_t *row,
@@ -670,36 +852,147 @@ static inline void rgb_draw_row16_opaque(uint16_t *dst, const uint8_t *row,
 	rgb_draw_rows16_opaque(dst, row, pal, 4 | !!flipx, 0);
 }
 
-static CPS3_LEAF_ATTR void rgb_draw_row16_mixed(uint16_t *restrict dst, const uint8_t *row,
-	uint32_t pal, int flipx)
+#if CPU_IS_LE
+/* one pixel if its pen is not clear; the OR fits the branch's delay slot */
+#define RGB_MIXED1(d, pen) do { \
+		uint32_t c_ = (pen); \
+		uintptr_t a_ = palette | c_; \
+		CPS3_KEEP_HERE(a_); \
+		if (c_) \
+			dst[d] = *(const uint16_t *)(a_ << 1); \
+	} while (0)
+
+#define RGB_MIXED4(d0, d1, d2, d3, word) do { \
+		if (word) { \
+			RGB_MIXED1(d0, (word >> 8) & 0xffu); \
+			RGB_MIXED1(d1, word & 0xffu); \
+			RGB_MIXED1(d2, word >> 24); \
+			RGB_MIXED1(d3, (word >> 16) & 0xffu); \
+		} \
+	} while (0)
+#endif
+
+/* Lines of a tile that are not all opaque, in one call. 'cls' holds their
+   classes, the first line's in the lowest two bits. Lines with clear pixels
+   go four pixels at a time: over a third of their words are all clear. */
+static CPS3_STRIP_LEAF CPS3_IN_ORDER void rgb_draw_rows16_mixed(uint16_t *restrict dst, const uint8_t *row,
+	uint32_t pal, uint32_t ctrl, int pitch, uint32_t cls)
 {
 	uintptr_t palette = rgb_palette(pal);
-	int x, flip = flipx ? 15 : 0;
+	int rows = (int)(ctrl >> 2);
+	int step = (ctrl & 2) ? -16 : 16;
+#if CPU_IS_LE
+	uintptr_t p = palette << 1;
+	uint32_t low = pal & 0xffu;
 
-#pragma GCC unroll 4
-	for (x = 0; x < 16; x++) {
-		uint8_t c = row[MEM_BE2(x ^ flip)];
-		if (c)
-			dst[x] = rgb_pen(palette, c);
-	}
+	low |= low << 8;
+	low |= low << 16;
+	do {
+		const uint32_t *w = (const uint32_t *)row;
+		uint32_t rc = cls & 3;
+
+		if (rc == ROW_MIXED) {
+			uint32_t a = w[0], b = w[1];
+			if (!(ctrl & 1)) {
+				RGB_MIXED4(0, 1, 2, 3, a);
+				a = w[2];
+				RGB_MIXED4(4, 5, 6, 7, b);
+				b = w[3];
+				RGB_MIXED4(8, 9, 10, 11, a);
+				RGB_MIXED4(12, 13, 14, 15, b);
+			} else {
+				RGB_MIXED4(15, 14, 13, 12, a);
+				a = w[2];
+				RGB_MIXED4(11, 10, 9, 8, b);
+				b = w[3];
+				RGB_MIXED4(7, 6, 5, 4, a);
+				RGB_MIXED4(3, 2, 1, 0, b);
+			}
+		} else if (rc == ROW_OPAQUE) {
+			uint32_t a = w[0], b = w[1];
+			if (!(ctrl & 1)) {
+				RGB_OPAQUE4(0, 1, 2, 3, a);
+				a = w[2];
+				RGB_OPAQUE4(4, 5, 6, 7, b);
+				b = w[3];
+				RGB_OPAQUE4(8, 9, 10, 11, a);
+				RGB_OPAQUE4(12, 13, 14, 15, b);
+			} else {
+				RGB_OPAQUE4(15, 14, 13, 12, a);
+				a = w[2];
+				RGB_OPAQUE4(11, 10, 9, 8, b);
+				b = w[3];
+				RGB_OPAQUE4(7, 6, 5, 4, a);
+				RGB_OPAQUE4(3, 2, 1, 0, b);
+			}
+		}
+		cls >>= 2;
+		dst += pitch;
+		row += step;
+	} while (--rows);
+#else
+	int flip = (ctrl & 1) ? 15 : 0, x;
+
+	do {
+		if ((cls & 3) != ROW_BLANK)
+			for (x = 0; x < 16; x++) {
+				uint8_t c = row[MEM_BE2(x)];
+				if (c)
+					dst[x ^ flip] = rgb_pen(palette, c);
+			}
+		cls >>= 2;
+		dst += pitch;
+		row += step;
+	} while (--rows);
+#endif
+}
+
+static inline void rgb_draw_row16_mixed(uint16_t *dst, const uint8_t *row,
+	uint32_t pal, int flipx)
+{
+	rgb_draw_rows16_mixed(dst, row, pal, 4 | !!flipx, 0, ROW_MIXED);
+}
+
+/* the same for palette indexes */
+static CPS3_INDEX_NOINLINE void draw_rows16_mixed(uint32_t *dst, const uint8_t *row,
+	uint32_t pal, uint32_t ctrl, int pitch, uint32_t cls)
+{
+	int rows = (int)(ctrl >> 2);
+	int step = (ctrl & 2) ? -16 : 16;
+	int flipx = (int)(ctrl & 1);
+
+	do {
+		uint32_t rc = cls & 3;
+
+		if (rc == ROW_MIXED)
+			draw_row16_mixed(dst, row, pal, flipx);
+		else if (rc == ROW_OPAQUE)
+			draw_row16_opaque(dst, row, pal, flipx);
+		cls >>= 2;
+		dst += pitch;
+		row += step;
+	} while (--rows);
 }
 
 /* Tilemaps can draw into both margins of the index buffer. There are no
    margins on the framebuffer, so clip the first and last columns. */
-static CPS3_NOINLINE void rgb_map_edge(uint16_t *dst, int pitch, int sx,
+static CPS3_STRIP_NOINLINE void rgb_map_edge(uint16_t *dst, int pitch, int sx,
 	const uint8_t *tile, uint32_t pal, int flipx, int flipy, int sub, int rows)
 {
+	uintptr_t palette = rgb_palette(pal);
 	int start = sx < 0 ? -sx : 0;
 	int end = gfx_width - sx < 16 ? gfx_width - sx : 16;
-	int r, x;
+	int flip = MEM_BE2(flipx ? 15 : 0);
+	const uint8_t *row = tile + ((flipy ? 15 - sub : sub) << 4);
+	int step = flipy ? -16 : 16;
+	int x;
 
-	for (r = 0; r < rows; r++, dst += pitch) {
-		int tr = flipy ? 15 - sub - r : sub + r;
-		const uint8_t *row = tile + (tr << 4);
+	for (; rows > 0; rows--, dst += pitch, row += step) {
+#pragma GCC unroll 0
 		for (x = start; x < end; x++) {
-			uint8_t c = row[MEM_BE2(flipx ? 15 - x : x)];
+			uint8_t c = row[x ^ flip];
 			if (c)
-				dst[sx + x] = cps3.pal_conv[pal | c];
+				dst[sx + x] = rgb_pen(palette, c);
 		}
 	}
 }
@@ -711,7 +1004,11 @@ static CPS3_NOINLINE void rgb_map_edge(uint16_t *dst, int pitch, int sx,
 #define DRAW_PIXEL      uint32_t
 #define DRAW_PEN(i)     (i)
 #define DRAW_RGB        0
+#define DRAW_CODE       CPS3_INDEX_CODE
+#define DRAW_NOINLINE   CPS3_INDEX_NOINLINE
 #include "cps3/cps3_draw.inc"
+#undef DRAW_NOINLINE
+#undef DRAW_CODE
 #undef DRAW_RGB
 #undef DRAW_PEN
 #undef DRAW_PIXEL
@@ -721,7 +1018,11 @@ static CPS3_NOINLINE void rgb_map_edge(uint16_t *dst, int pitch, int sx,
 #define DRAW_PIXEL      uint16_t
 #define DRAW_PEN(i)     cps3.pal_conv[i]
 #define DRAW_RGB        1
+#define DRAW_CODE       CPS3_STRIP_CODE
+#define DRAW_NOINLINE   CPS3_STRIP_NOINLINE
 #include "cps3/cps3_draw.inc"
+#undef DRAW_NOINLINE
+#undef DRAW_CODE
 #undef DRAW_RGB
 #undef DRAW_PEN
 #undef DRAW_PIXEL
@@ -802,26 +1103,16 @@ static void emit_tile(uint32_t code, uint32_t pal, int flipx, int flipy,
 	if (h == 16 && cls != ROW_ALL_OPAQUE) {
 		/* tighten vertical span to the tile's first and last non-blank rows:
 		   bit 2*r+1 of (cls & 0xaaaaaaaa) is 1 iff row r is non-blank */
-		uint32_t nonblank = cls & 0xaaaaaaaau;
-		if (!flipy) {
-			uint32_t r0 = (uint32_t)(y0 - sy);
-			uint32_t r1 = (uint32_t)(y1 - sy);
-			uint32_t m = nonblank & (0xffffffffu << (r0 << 1)) &
-				(0xffffffffu >> (30u - (r1 << 1)));
-			if (!m)
-				return;
-			y0 = sy + (__builtin_ctz(m) >> 1);
-			y1 = sy + ((31 - __builtin_clz(m)) >> 1);
-		} else {
-			uint32_t lo = (uint32_t)(15 - (y1 - sy));
-			uint32_t hi = (uint32_t)(15 - (y0 - sy));
-			uint32_t m = nonblank & (0xffffffffu << (lo << 1)) &
-				(0xffffffffu >> (30u - (hi << 1)));
-			if (!m)
-				return;
-			y0 = sy + 15 - ((31 - __builtin_clz(m)) >> 1);
-			y1 = sy + 15 - (__builtin_ctz(m) >> 1);
-		}
+		uint32_t r0 = (uint32_t)(y0 - sy), r1 = (uint32_t)(y1 - sy), m;
+
+		if (flipy)
+			cls = row_classes_flipped(cls);
+		m = cls & 0xaaaaaaaau & (0xffffffffu << (r0 << 1)) &
+			(0xffffffffu >> (30u - (r1 << 1)));
+		if (!m)
+			return;
+		y0 = sy + (__builtin_ctz(m) >> 1);
+		y1 = sy + ((31 - __builtin_clz(m)) >> 1);
 	}
 	if (!(c = new_cmd()))
 		return;
@@ -913,9 +1204,25 @@ static void draw_sprites(void)
 				int pal   = (value1 & 0x000001ff);
 				int xpos2 = (value2 & 0x03ff0000) >> 16;
 				int xsizedraw2 = ((value3 & 0x007f0000) >> 16) + 1;
+				int actualpal = whichpal ? global_pal : pal;
+				int color_granularity = ((whichbpp ? global_bpp : bpp) ? 6 : 8);
+				int trans = (global_alpha || alpha) ? TRANSPARENCY_PEN_INDEX_BLEND : TRANSPARENCY_PEN_INDEX;
 				uint32_t xinc, yinc, xscale, yscale, xacc;
-				int actualpal, color_granularity, trans, count, w, h;
-				int base_x, base_y, xx, yy;
+				int count, w, h, base_x, base_y, xx, yy;
+
+				/* most sprites: one tile, 16 by 16 pixels. The same as below
+				   with xinc = yinc = 16 << 16 */
+				if ((value3 & 0x7f7f000f) == 0x0f0f0005) {
+					int x = xpos + xpos2 + gscrollx - 7;
+					int y = 0x3e6 - (ypos + ypos2 + gscrolly);
+
+					x = ((x & 0x3ff) ^ 0x200) - 0x200;
+					y = ((y & 0x3ff) ^ 0x200) - 0x200;
+					if (x > -16 && x <= gfx_max_x)
+						emit_tile(tileno, actualpal, flipx, flipy, x, y, 0x10000, 0x10000,
+							16, 16, color_granularity, trans);
+					continue;
+				}
 
 				/* sizes are powers of two: divide by shifting */
 				xinc = (uint32_t)(xsizedraw2 << 16) >> tilesshift[xsize2];
@@ -942,10 +1249,6 @@ static void draw_sprites(void)
 				if (!flipx) xpos2 -= ((xsize2 + 1) * xinc) >> 16;
 				else xpos2 += (xsize2 * xinc) >> 16;
 				if (flipy) ypos2 -= (ysize2 * yinc) >> 16;
-
-				actualpal = whichpal ? global_pal : pal;
-				color_granularity = ((whichbpp ? global_bpp : bpp) ? 6 : 8);
-				trans = (global_alpha || alpha) ? TRANSPARENCY_PEN_INDEX_BLEND : TRANSPARENCY_PEN_INDEX;
 
 				base_x = xpos + xpos2 + gscrollx + 1;
 				base_y = 0x3ee - (ypos + ypos2 + gscrolly);
@@ -1004,7 +1307,7 @@ static void draw_ss_layer(uint16_t *out, int pitch)
 			int pal, flipx, flipy;
 
 			/* empty cell, or a tile known to have no pixels */
-			if (tile == 0 || cps3_ss_tile_state[tile + 0x200] == 1)
+			if (tile == 0 || cps3_ss_tile_state[tile + 0x200] == SS_BLANK)
 				continue;
 			pal = ((data & 0x003f) >> 1) + (cps3.ss_pal_base << 5);
 			flipx = data & 0x0080;
@@ -1014,70 +1317,113 @@ static void draw_ss_layer(uint16_t *out, int pitch)
 	}
 }
 
-/* the cells draw_ss_layer() would draw this frame, for the strips (the
-   tiles' blank state worked out here, on the main CPU, as drawgfx_ss()
-   does); 0 if there are more than TEXT_CELLS_MAX */
-static CPS3_NOINLINE int text_record(void)
+/* the cells draw_ss_layer() would draw in text row y, and in text_filled[]
+   what the opaque ones cover; returns how many */
+static CPS3_NOINLINE uint32_t text_record_row(int y, text_cell_t *out)
 {
 	const uint8_t *ss = cps3.ss;
-	uint8_t *state = cps3_ss_tile_state;
-	uint32_t pal_base = (uint32_t)cps3.ss_pal_base << 5;
 	int bank = (cps3.ss_bank_base & 0x01000000) ? 0x0000 : 0x0800;
-	int width = gfx_width, height = gfx_height;
-	int prev_rowscroll = 0, line;
-	uint32_t n = 0;
+	const uint16_t *cells = (const uint16_t *)(ss + (((y * 64 + bank) * 4) & (CPS3_SS_SIZE - 1)));
+	uint32_t pal_base = (uint32_t)cps3.ss_pal_base << 5;
+	uint32_t half[2] = { 0, 0 };    /* 8-pixel columns, even and odd */
+	int width = gfx_width, prev_rowscroll = 0, line;
+	text_cell_t *c = out;
 
-	for (line = 0; line < TEXT_ROWS * 8; line++) {
-		int y = line / 8;
-		int count = (y * 64) + bank;
+	for (line = y * 8; line < y * 8 + 8; line++) {
 		int rowscroll = (int)(be16_rd32(ss, ((((line - 1) & 0x1ff) + 0x4000 / 4) * 4)) >> 16);
 		int x, x_last;
 
-		if ((line & 7) == 0)
-			text_row_start[y] = (uint16_t)n;
 		if (rowscroll == prev_rowscroll && (y * 8 != line))
 			continue;
 		prev_rowscroll = rowscroll;
-		if (y * 8 > height - 8)
-			continue;
 
 		x_last = (rowscroll + width - 8) >> 3;
 		if (x_last > 63)
 			x_last = 63;
 		for (x = (rowscroll + 7) >> 3; x <= x_last; x++) {
-			const uint16_t *cell = (const uint16_t *)(ss +
-				(((count + x) * 4) & (CPS3_SS_SIZE - 1)));
-			uint32_t tile = cell[0] & 0x1ff, code = tile + 0x200;
-			int sx;
-			uint32_t lo;
-			text_cell_t *c;
+			uint32_t tile = cells[x * 2] & 0x1ff, state = cps3_ss_tile_state[tile + 0x200];
+			uint32_t lo = cells[x * 2 + 1];
+			int sx = (x * 8) - rowscroll;
 
-			if (tile == 0 || state[code] == 1)
+			if (tile == 0 || state == SS_BLANK)
 				continue;
-			if (state[code] == 0) {
-				const uint8_t *src = ss + code * 64;
-				uint32_t any = 0;
-				int i;
-
-				for (i = 0; i < 64; i += 8)
-					any |= src[i + MEM_BE2(1)] | src[i + MEM_BE2(3)] |
-						src[i + MEM_BE2(5)] | src[i + MEM_BE2(7)];
-				state[code] = any ? 2 : 1;
-				if (!any)
-					continue;
-			}
-			if (n == TEXT_CELLS_MAX)
-				return 0;
-			sx = (x * 8) - rowscroll;
-			lo = cell[1];
-			c = &text_cells[n++];
+			if (state == SS_OPAQUE && !(sx & 7))
+				half[(sx >> 3) & 1] |= 0x80000000u >> (sx >> 4);
 			c->x = (int16_t)sx;
-			c->code = (uint16_t)code;
+			c->code = (uint16_t)(tile + 0x200);
 			c->pal = (uint16_t)((((lo & 0x003f) >> 1) + pal_base) & 0x1fff);
 			c->flip = (uint16_t)(((lo & 0x0080) ? 1 : 0) | ((lo & 0x0040) ? 2 : 0));
+			c++;
 		}
 	}
-	text_row_start[TEXT_ROWS] = (uint16_t)n;
+	text_filled[y] = half[0] & half[1];
+	return (uint32_t)(c - out);
+}
+
+/* The cells draw_ss_layer() would draw this frame, for the strips; 0 if
+   there are more than TEXT_CELLS_MAX. Most frames change a few rows at
+   most, so only those with a write to their map or row scroll are listed
+   again, or all if a tile has become blank or opaque or is no longer so. */
+static CPS3_NOINLINE int text_record(void)
+{
+	static struct {
+		uint32_t pal_base, bank;
+		int width, height;
+		uint32_t tiles[0x200 / 4];      /* the tiles' states; 0: none yet */
+	} last;
+	static text_cell_t row[8 * 64];         /* listed anew for each line at most */
+	uint32_t bank = (cps3.ss_bank_base & 0x01000000) ? 0 : 0x0800 * 4 / 64;
+	uint8_t *state = cps3_ss_tile_state;
+	int all = last.pal_base != cps3.ss_pal_base || last.bank != bank ||
+		last.width != gfx_width || last.height != gfx_height;
+	int i, y;
+
+	/* the tiles written since, or classified by drawgfx_ss() */
+	for (i = 0; i < 0x200 / 4; i++) {
+		int k;
+
+		if (last.tiles[i] && last.tiles[i] == ((const uint32_t *)(state + 0x200))[i])
+			continue;
+		for (k = 0x200 + i * 4; k < 0x204 + i * 4; k++) {
+			uint8_t *was = (uint8_t *)last.tiles + k - 0x200;
+			uint8_t is = state[k] ? state[k] : ss_tile_classify((uint32_t)k);
+
+			all |= *was != is;
+			*was = is;
+		}
+	}
+
+	for (y = 0; y < TEXT_ROWS; y++) {
+		uint32_t *map = (uint32_t *)(state + bank + y * 4);
+		uint8_t *scroll0 = state + 0x100 + (((y * 8 - 1) & 0x1ff) >> 4);
+		uint8_t *scroll1 = state + 0x100 + ((y * 8 + 6) >> 4);
+		uint32_t start = text_row_start[y], n, was_n, after;
+
+		if (!all && *map == 0x01010101u * SS_KNOWN && *scroll0 && *scroll1)
+			continue;
+		*map = 0x01010101u * SS_KNOWN;
+		n = y * 8 <= gfx_height - 8 ? text_record_row(y, row) : (text_filled[y] = 0);
+		was_n = text_row_start[y + 1] - start;
+		if (n != was_n) {
+			/* move the rows after it */
+			after = text_row_start[TEXT_ROWS] - text_row_start[y + 1];
+			if (start + n + after > TEXT_CELLS_MAX) {
+				last.width = 0;
+				return 0;
+			}
+			memmove(&text_cells[start + n], &text_cells[start + was_n], after * sizeof(row[0]));
+			for (i = y + 1; i <= TEXT_ROWS; i++)
+				text_row_start[i] = (uint16_t)(text_row_start[i] + n - was_n);
+		}
+		memcpy(&text_cells[start], row, n * sizeof(row[0]));
+	}
+	/* a scroll entry's 64 bytes serve several rows */
+	for (i = 0; i < 0x20; i++)
+		state[0x100 + i] = SS_KNOWN;
+	last.pal_base = cps3.ss_pal_base;
+	last.bank = bank;
+	last.width = gfx_width;
+	last.height = gfx_height;
 	return 1;
 }
 
@@ -1106,7 +1452,7 @@ static inline uint32_t pack_u16_pair(uint32_t lo, uint32_t hi)
    Branchless 4-pixel unrolled loop with 32-bit packed writes: Allegrex has no
    dynamic branch predictor, so data-dependent run skips cost more in branch
    stalls and I-cache than they save in pal_conv[] hits. */
-static CPS3_LEAF_ATTR void resolve_row_1x1(uint16_t *restrict dst,
+static CPS3_INDEX_LEAF void resolve_row_1x1(uint16_t *restrict dst,
 	const uint32_t *restrict row, const uint16_t *restrict conv, int w)
 {
 	int x = 0;
@@ -1134,7 +1480,7 @@ static CPS3_LEAF_ATTR void resolve_row_1x1(uint16_t *restrict dst,
 }
 
 /* Resolve one stretched scanline (fsz != 0x10000) with branchless 32-bit
-   packed writes. Kept out of .text.cps3_strip so 1:1 frames don't pay I-cache
+   packed writes. Kept out of the strip sections so 1:1 frames don't pay I-cache
    sets for it. */
 static CPS3_COLD_LEAF_ATTR void resolve_row_zoom(uint16_t *restrict dst,
 	const uint32_t *restrict row, const uint16_t *restrict conv, int w, uint32_t fsz)
@@ -1220,7 +1566,7 @@ static size_t strip_span(void)
 		~(size_t)(CPS3_CACHE_LINE - 1);
 }
 
-static CPS3_STRIP_CODE void strip_clear_at(uint32_t *buf, int rows)
+static CPS3_INDEX_CODE void strip_clear_at(uint32_t *buf, int rows)
 {
 	size_t bytes = strip_span();
 	size_t pitch_bytes = (size_t)strip_pitch * sizeof(uint32_t);
@@ -1349,67 +1695,357 @@ static void zoom_drop_screen_lines(int y0, int y1)
 	}
 }
 
+/* the tilemaps' registers for the strips of a 1:1 frame, before the second
+   processor is told of it */
+static void map_layers_setup(void)
+{
+	int n;
+
+	for (n = 0; n < 4; n++) {
+		uint32_t regs0 = cps3_vreg32(cps3.vreg, 8 + n * 4 + 0);
+		uint32_t regs1 = cps3_vreg32(cps3.vreg, 8 + n * 4 + 1);
+		uint32_t regs2 = cps3_vreg32(cps3.vreg, 8 + n * 4 + 2);
+		map_layer_t *l = &map_layers[n];
+
+		l->kind = !(regs1 & 0x8000) ? MAP_OFF : (regs1 & 0x4000) ? MAP_LINESCROLL : MAP_PLAIN;
+		l->scrollx = (uint16_t)(regs0 >> 16);
+		l->scrolly = (uint16_t)((regs0 & 0xffff) + 4);
+		l->base = ((regs2 & 0x007f0000) >> 16) << 12;
+		l->lines = ((regs2 & 0x7f000000) >> 24) << 10;
+	}
+}
+
+/* no rows of another frame: at the start of each, on each processor */
+static void strip_state_reset(strip_state_t *st)
+{
+	int n;
+
+	for (n = 0; n < 4; n++)
+		st->rows[n][0].key = st->rows[n][1].key = 0;
+}
+
+/* 32 of a map row's 64 columns, from 'col' on (they wrap) */
+static inline uint32_t map_window(const uint32_t mask[2], uint32_t col)
+{
+	uint32_t a = mask[col >> 5], b = mask[(col >> 5) ^ 1];
+
+	col &= 31;
+	return (a << col) | ((b >> 1) >> (31 - col));
+}
+
+/* the tiles of 'columns' (bit 31: column 'col') of a map row */
+static CPS3_STRIP_NOINLINE void map_row_decode(map_row_t *m, uint32_t col, uint32_t columns)
+{
+	const uint8_t *cells = cps3.spr + (m->key & ~1u);
+
+	do {
+		uint32_t x = (uint32_t)__builtin_clz(columns);
+		uint32_t c = (col + x) & 63, word = c >> 5, bit = 0x80000000u >> (c & 31);
+#if CPU_IS_LE
+		const uint16_t *cell = (const uint16_t *)(cells + (c << 2));
+		uint32_t tile = (cell[0] >> 1) & (CRAM_TILES - 1), lo = cell[1];
+#else
+		uint32_t lo = be16_rd32(cells, c * 4);
+		uint32_t tile = (lo >> 17) & (CRAM_TILES - 1);
+#endif
+		uint32_t cls = cram_tile_class(tile);
+
+		columns &= ~(0x80000000u >> x);
+		m->known[word] |= bit;
+		if (cls == ROW_ALL_BLANK)
+			continue;
+		m->drawn[word] |= bit;
+		if (cls == ROW_ALL_OPAQUE)
+			m->opaque[word] |= bit;
+		else if (lo & 0x0800)
+			cls = row_classes_flipped(cls);
+		m->at[c].tile = (tile << 8) | ((lo & 0x1000) >> 12) | ((lo & 0x0800) >> 10);
+		m->at[c].pal = (lo & 0x01ff) << ((lo & 0x0200) ? 6 : 8);
+		m->cls[c] = cls;
+	} while (columns);
+}
+
+/* the horizontal scroll a map's line adds */
+static inline uint32_t line_scroll(const map_layer_t *l, int line)
+{
+	return (spr32(cps3.spr, l->lines + ((uint32_t)(line + 16) & 0x3ff)) >> 16) & 0x3ff;
+}
+
+/* the 16-pixel screen columns that pixels x0..x1-1 fill */
+static inline uint32_t columns_filled(int x0, int x1)
+{
+	x0 = (x0 + 15) >> 4;
+	x1 >>= 4;
+	return x0 < x1 ? (0xffffffffu >> x0) & ~(0xffffffffu >> x1) : 0;
+}
+
+/* Lines y0..y1 of a tilemap command for strip_plan(): one part for each
+   row of tiles and run of lines with one scroll. Returns where st->plan goes
+   on, or NULL if the parts do not fit; '*filled' gains the columns the
+   layer's opaque tiles fill on all of the lines. */
+static CPS3_STRIP_CODE uintptr_t *plan_tilemap(strip_state_t *st, const draw_cmd_t *c, int y0, int y1,
+	uint32_t *filled, map_part_t **parts, uintptr_t *out)
+{
+	const map_layer_t *l = &map_layers[c->code];
+	uint32_t before = *filled, fills = 0xffffffffu, off = 0xffffffffu >> (gfx_width >> 4);
+	map_part_t *part = *parts;
+	int yy = 0, first = c->sx, count = c->sy, lines = 0;
+
+	if (l->kind == MAP_OFF)
+		return out;
+	while (yy < count) {
+		int y = (first + yy) & 0x3ff, line, sub, rows;
+		uint32_t key, scroll = l->scrollx, col, xoff, wanted, drawn, opaque, mixed, lines_mask;
+		map_row_t *m;
+
+		if (y > y1) {
+			/* on to the next visible line (the range may wrap to 0) */
+			yy += 0x400 - y;
+			continue;
+		}
+		if (y < y0) {
+			yy += y0 - y;
+			continue;
+		}
+		line = (y + l->scrolly) & 0x3ff;
+		sub = line & 15;
+		rows = 16 - sub;
+		if (rows > count - yy)
+			rows = count - yy;
+		if (rows > y1 + 1 - y)
+			rows = y1 + 1 - y;
+		if (l->kind == MAP_LINESCROLL) {
+			uint32_t add = line_scroll(l, line);
+			int n = 1;
+
+			while (n < rows && line_scroll(l, line + n) == add)
+				n++;
+			rows = n;
+			scroll += add;
+		}
+		yy += rows;
+		lines += rows;
+
+		line = ((line >> 4) + 1) & 63;
+		key = ((l->base + ((uint32_t)line << 8)) & (CPS3_SPR_SIZE - 1)) | 1;
+		m = &st->rows[c->code][line & 1];
+		if (m->key != key) {
+			m->key = key;
+			m->known[0] = m->known[1] = m->drawn[0] = m->drawn[1] = 0;
+			m->opaque[0] = m->opaque[1] = 0;
+		}
+		col = (scroll >> 4) & 63;
+		xoff = scroll & 15;
+		/* the screen's columns, and one more if they lie across the map's */
+		wanted = xoff ? ~(off >> 1) : ~off;
+		if (gfx_width >> 4 == 31 && xoff)
+			wanted = 0xffffffffu;
+		drawn = wanted & ~map_window(m->known, col);
+		if (drawn)
+			map_row_decode(m, col, drawn);
+		drawn = map_window(m->drawn, col) & wanted;
+		opaque = map_window(m->opaque, col) & wanted;
+		/* column x of the map lies on screen columns x-1 and x, or on x alone */
+		drawn &= ~(xoff ? before & ((before >> 1) | 0x80000000u) : before);
+		/* tiles with clear pixels may have none on these lines, or only those */
+		lines_mask = (1u << (2 * rows)) - 1;
+		for (mixed = drawn & ~opaque; mixed; ) {
+			int x = __builtin_clz(mixed);
+			uint32_t cls = (m->cls[(col + x) & 63] >> (2 * sub)) & lines_mask;
+			uint32_t bit = 0x80000000u >> x;
+
+			mixed &= ~bit;
+			if (cls == (ROW_ALL_OPAQUE & lines_mask))
+				opaque |= bit;
+			else if (cls == (ROW_ALL_BLANK & lines_mask))
+				drawn &= ~bit;
+		}
+		fills &= xoff ? opaque & (opaque << 1) : opaque;
+		if (!drawn)
+			continue;
+		if (part == st->parts + PLAN_MAPS)
+			return NULL;
+		part->row = m;
+		part->columns = drawn;
+		part->opaque = drawn & opaque;
+		part->col = (uint8_t)col;
+		part->xoff = (uint8_t)xoff;
+		part->y = (uint8_t)y;
+		part->sub = (uint8_t)sub;
+		part->rows = (uint8_t)rows;
+		*out++ = (uintptr_t)part++ | 1;
+	}
+	if (lines == y1 - y0 + 1)
+		*filled |= fills;
+	*parts = part;
+	return out;
+}
+
+/* What lines y0..y1 of a 1:1 frame show, a band or a strip of one. The
+   band's commands are walked from the front back, keeping the 16-pixel screen
+   columns that opaque tiles have filled on all of the lines so far. Whatever lies wholly behind
+   those is left out: every one of its pixels would be drawn over. Tiles that
+   only fill part of a column or of the lines count for nothing, which costs
+   time but never changes the picture.
+
+   st->plan gets the rest, front first; returns how many, or -1 if they do
+   not fit (the strip is then drawn command by command). '*open' gets the
+   columns that nothing fills: the only ones where the background shows. */
+static CPS3_STRIP_NOINLINE int strip_plan(strip_state_t *st, int y0, int y1, uint32_t *open)
+{
+	const uint16_t *first = bucket_items + bucket_start[y0 >> BAND_SHIFT];
+	const uint16_t *item = bucket_items + bucket_start[(y0 >> BAND_SHIFT) + 1];
+	int s0 = y0 >> strip_shift, s1 = y1 >> strip_shift;
+	const draw_cmd_t *cmd_base = cmds;
+	uint32_t off = 0xffffffffu >> (gfx_width >> 4), filled = off;
+	uintptr_t *out = st->plan;
+	map_part_t *part = st->parts;
+	int run0 = 0, run1 = 0;         /* opaque sprite tiles side by side */
+	uint32_t lines_mask = (1u << (2 * (y1 - y0 + 1))) - 1;
+
+	*open = ~off;
+	if (item - first > PLAN_MAX - PLAN_MAPS)
+		return -1;
+	/* the text layer is in front of everything */
+	if (text_in_strips)
+		filled |= text_filled[y0 >> 3];
+	while (item != first && filled != 0xffffffffu) {
+		const draw_cmd_t *c = &cmd_base[*--item];
+		int sx = c->sx;
+
+		if (c->s0 > s1 || c->s1 < s0)
+			continue;
+		if (c->kind == CMD_TILE_1X1) {
+			uint32_t touched = 0x80000000u >> (sx >> 4);
+
+			if (sx & 15)
+				touched |= touched >> 1;
+			if (!(touched & ~filled))
+				continue;
+			if (c->sy <= y0 && c->sy + 15 >= y1 &&
+			    ((c->u.fast.cls >> (2 * (y0 - c->sy))) & lines_mask) == (ROW_ALL_OPAQUE & lines_mask)) {
+				if (sx + 16 == run0) {
+					run0 = sx;
+				} else if (sx == run1) {
+					run1 = sx + 16;
+				} else {
+					filled |= columns_filled(run0, run1);
+					run0 = sx;
+					run1 = sx + 16;
+				}
+			}
+		} else if (c->kind == CMD_TILEMAP) {
+			filled |= columns_filled(run0, run1);
+			run0 = run1 = 0;
+			out = plan_tilemap(st, c, y0, y1, &filled, &part, out);
+			if (!out)
+				return -1;
+			continue;
+		} else if (filled != off) {
+			/* a scaled tile, or one across the edge of the screen */
+			int x1 = sx + ((c->u.zoom.scalex * 16 + 0x8000) >> 16) - 1;
+
+			if (x1 > gfx_max_x)
+				x1 = gfx_max_x;
+			if (sx < 0)
+				sx = 0;
+			if (sx > x1 || !((0xffffffffu >> (sx >> 4)) & ~(0x7fffffffu >> (x1 >> 4)) & ~filled))
+				continue;
+		}
+		*out++ = (uintptr_t)c;
+	}
+	filled |= columns_filled(run0, run1);
+	*open = ~filled;
+	return (int)(out - st->plan);
+}
+
 /* S: the frame as the second processor reads it, written before
    split_begin() */
 static struct __attribute__((aligned(CPS3_CACHE_LINE))) split_frame {
 	uint16_t *out;
 	int pitch;
-	int strips;
+	int bands;
 } split;
 
+/* 'colour' in the given 16-pixel columns of a framebuffer line */
+static inline void fill_columns(uint16_t *line, uint32_t columns, uint16_t colour)
+{
+	uint32_t pair = pack_u16_pair(colour, colour);
+
+	while (columns) {
+		int x = __builtin_clz(columns), i;
+		uint16_t *dst = line + 16 * x;
+
+		columns &= ~(0x80000000u >> x);
+		if (((uintptr_t)dst & 3) == 0) {
+			uint32_t *d = (uint32_t *)dst;
+			d[0] = d[1] = d[2] = d[3] = pair;
+			d[4] = d[5] = d[6] = d[7] = pair;
+		} else {
+			for (i = 0; i < 16; i++)
+				dst[i] = colour;
+		}
+	}
+}
+
 /* A and S, 1:1 strips without blending. The background is palette entry
-   zero, which can be any colour. Each CPU writes only its own rows. */
-static CPS3_STRIP_CODE void draw_direct(uint16_t *out, int pitch, int s, int y0, int y1, uint64_t *tm)
+   zero, which can be any colour; it is written only where no opaque tile
+   will be. Each CPU writes only its own rows. */
+static CPS3_STRIP_CODE void draw_direct(strip_state_t *st, uint16_t *out, int pitch, int y0, int y1, uint64_t *tm)
 {
 	draw_target_t target = { out, 0, pitch, y0, y1, 1 };
 	uint16_t bg = cps3.pal_conv[0];
-	int y, x, w = gfx_width;
+	int y, n;
+	uint32_t open;
 
+	n = strip_plan(st, y0, y1, &open);
 	for (y = y0; y <= y1; y++) {
 		uint16_t *dst = out + (size_t)y * pitch;
-		cps3_lines_new(dst, dst + w);
-		if (((uintptr_t)dst & 3) == 0) {
-			uint32_t *d = (uint32_t *)dst;
-			uint32_t pair = pack_u16_pair(bg, bg);
-
-			/* Both screen widths are multiples of 16. */
-#pragma GCC unroll 0
-			for (x = 0; x < w / 2; x += 8) {
-				d[x] = d[x + 1] = d[x + 2] = d[x + 3] = pair;
-				d[x + 4] = d[x + 5] = d[x + 6] = d[x + 7] = pair;
-			}
-		} else {
-			for (x = 0; x < w; x++)
-				dst[x] = bg;
-		}
+		cps3_lines_new(dst, dst + gfx_width);
+		fill_columns(dst, open, bg);
 	}
-	rgb_draw_strip(&target, s, tm);
+	if (n >= 0)
+		rgb_draw_plan(&target, st, n, tm);
+	else
+		rgb_draw_strip(&target, tm);
+	rgb_draw_strip_text(&target, tm);
 }
 
-/* S on the second processor. Both paths write the finished framebuffer
-   lines back to RAM before signalling completion. */
-static CPS3_ME_CODE void worker_strip(int t)
+/* a strip as palette indexes, into lines that are zero */
+static CPS3_INDEX_NOINLINE void draw_indexed(strip_state_t *st, const draw_target_t *target, uint64_t *tm)
+{
+	uint32_t open;
+	int n = zoom_fsz == 0x10000 ? strip_plan(st, target->y0, target->y1, &open) : -1;
+
+	if (n >= 0)
+		draw_plan(target, st, n, tm);
+	else
+		draw_strip(target, tm);
+	draw_strip_text(target, tm);
+}
+
+/* S on the second processor, lines y0..y1: a band or a strip. Both paths
+   write the finished framebuffer lines back to RAM before signalling
+   completion. */
+static CPS3_ME_CODE void worker_strip(int y0, int y1, int indexed)
 {
 	uint32_t *buf = resolve_frame.buffers[0];
 	const uint16_t *conv = cps3.pal_conv;
-	int y0 = t << strip_shift, y1 = y0 + STRIP_ROWS - 1, w = gfx_width, y;
+	int w = gfx_width, y;
 	int nw = new_line_width(w, split.pitch);
 	draw_target_t target;
 
-	if (y1 > gfx_max_y)
-		y1 = gfx_max_y;
-	if (!needs_index[t]) {
-		draw_direct(split.out, split.pitch, t, y0, y1, NULL);
+	if (!indexed) {
+		draw_direct(&worker_strip_state, split.out, split.pitch, y0, y1, NULL);
 		for (y = y0; y <= y1; y++) {
 			uint16_t *dst = split.out + (size_t)y * split.pitch;
 			cps3_lines_flush_touching(dst, dst + w);
 		}
-		cps3_sync();
 		return;
 	}
 	target = (draw_target_t){ buf, y0, strip_pitch, y0, y1, 1 };
 	strip_clear_at(buf, y1 - y0 + 1);
-	draw_strip(&target, t, NULL);
+	draw_indexed(&worker_strip_state, &target, NULL);
 	if (zoom_fsz != 0x10000) {
 		zoom_resolve(split.out, split.pitch, buf, strip_pitch, y0, y1, 1);
 		zoom_copy_back(buf, strip_pitch, y0, y1);
@@ -1417,7 +2053,6 @@ static CPS3_ME_CODE void worker_strip(int t)
 			const uint32_t *row = buf + (size_t)(y - y0) * strip_pitch;
 			cps3_lines_drop((void *)(row - 16), (void *)(row + strip_end));
 		}
-		cps3_sync();
 		return;
 	}
 	{
@@ -1431,23 +2066,51 @@ static CPS3_ME_CODE void worker_strip(int t)
 			cps3_lines_drop((void *)(row - 16), (void *)(row + se));
 		}
 	}
+}
+
+/* the last line of the strip or band that starts at y0 */
+static inline int last_line(int y0, int rows)
+{
+	return y0 + rows - 1 < gfx_max_y ? y0 + rows - 1 : gfx_max_y;
+}
+
+/* 1 if a strip of the band that starts at line y0 blends */
+static inline int band_blends(int y0)
+{
+	int s = y0 >> strip_shift, s1 = last_line(y0, BAND_ROWS) >> strip_shift, any = 0;
+
+	for (; s <= s1; s++)
+		any |= needs_index[s];
+	return any;
+}
+
+static CPS3_ME_CODE void worker_band(int b)
+{
+	int y0 = b << BAND_SHIFT, y1 = last_line(y0, BAND_ROWS);
+
+	if (!band_blends(y0))
+		worker_strip(y0, y1, 0);
+	else
+		for (; y0 <= y1; y0 += STRIP_ROWS)
+			worker_strip(y0, last_line(y0, STRIP_ROWS), needs_index[y0 >> strip_shift]);
 	cps3_sync();
 }
 
-/* Which side draws strip t. The main CPU takes strips from the top, the
-   second processor from the bottom; each asks for its next strip by
+/* Which side draws band t. The main CPU takes bands from the top, the
+   second processor from the bottom; each asks for its next band by
    writing its counter (top = t + 1, or bottom = t), then reads the other
    side's. Both reach the counters uncached, with a sync between the write
    and the read, so at least one of them sees the other's request: a side
-   that sees none has the strip. Should both see the other's, the second
+   that sees none has the band. Should both see the other's, the second
    processor gives way (bottom back to t + 1) and the main CPU, which sees
    bottom at t or below, waits until the second processor has either given
-   way or committed to the strip. */
+   way or committed to the band. */
 CPS3_ME_CODE void cps3_split_work(const cps3_split_view_t *v)
 {
 	int t;
 
-	for (t = split.strips - 1; t >= 0; t--) {
+	strip_state_reset(&worker_strip_state);
+	for (t = split.bands - 1; t >= 0; t--) {
 		*v->bottom = (uint32_t)t;
 		cps3_sync();
 		if (*v->top > (uint32_t)t) {
@@ -1457,17 +2120,17 @@ CPS3_ME_CODE void cps3_split_work(const cps3_split_view_t *v)
 		}
 		*v->committed = (uint32_t)t;
 		cps3_sync();
-		worker_strip(t);
+		worker_band(t);
 	}
 }
 
 /* the main CPU's view of the counters this frame, and whether the second
-   processor stopped answering (the main CPU then draws every strip left) */
+   processor stopped answering (the main CPU then draws every band left) */
 static cps3_split_view_t split_main;
 static int split_gone;
 
-/* on the main CPU: 1 if strip t is its own, 0 if the second processor's
-   (then so are the strips below it) */
+/* on the main CPU: 1 if band t is its own, 0 if the second processor's
+   (then so are the bands below it) */
 static CPS3_STRIP_CODE int split_claim(int t)
 {
 	const cps3_split_view_t *v = &split_main;
@@ -1525,12 +2188,12 @@ static int test_end(void *ctx)
 }
 
 /* S: the second processor's share drawn first, as if the main CPU had
-   already asked for the strips above a point that moves each frame (from
+   already asked for the bands above a point that moves each frame (from
    none of them to all), then the main CPU starts from the top */
 static uint32_t test_top, test_bottom, test_committed;
 static uint32_t test_split_frames;
 
-static int test_split_begin(void *ctx, int strips, cps3_split_view_t *main)
+static int test_split_begin(void *ctx, int bands, cps3_split_view_t *main)
 {
 	cps3_split_view_t v;
 
@@ -1538,8 +2201,8 @@ static int test_split_begin(void *ctx, int strips, cps3_split_view_t *main)
 	v.top = &test_top;
 	v.bottom = &test_bottom;
 	v.committed = &test_committed;
-	test_top = (test_split_frames++ * 7) % (uint32_t)(strips + 1);
-	test_bottom = test_committed = (uint32_t)strips;
+	test_top = (test_split_frames++ * 7) % (uint32_t)(bands + 1);
+	test_bottom = test_committed = (uint32_t)bands;
 	cps3_split_work(&v);
 	test_top = 0;
 	*main = v;
@@ -1672,7 +2335,7 @@ int cps3_set_worker(const cps3_worker_t *r)
 	return 1;
 }
 
-/* zoomed strip resolve + copy-back, out of .text.cps3_strip so 1:1 frames
+/* zoomed strip resolve + copy-back, out of the strip sections so 1:1 frames
    do not pay I-cache lines for it */
 static CPS3_NOINLINE void resolve_strip_zoom(uint16_t *out, int pitch, int y0, int y1)
 {
@@ -1687,7 +2350,7 @@ static CPS3_NOINLINE void resolve_strip_zoom(uint16_t *out, int pitch, int y0, i
 
 /* resolve palette indices of a strip's lines y0..y1 (1:1), then drop the
    lines: strip_clear() zeroes them before the next strip */
-static CPS3_STRIP_CODE void resolve_strip(uint16_t *out, int pitch, int y0, int y1)
+static CPS3_INDEX_NOINLINE void resolve_strip(uint16_t *out, int pitch, int y0, int y1)
 {
 	const uint16_t *conv = cps3.pal_conv;
 	const uint32_t *row;
@@ -1708,35 +2371,38 @@ static CPS3_STRIP_CODE void resolve_strip(uint16_t *out, int pitch, int y0, int 
 	}
 }
 
-/* sort the recorded commands into per-strip lists, keeping their order */
+/* sort the recorded commands into a list for each band, keeping their
+   order, and find the strips that a blending command touches */
 static int bucket_commands(int strips)
 {
 	const draw_cmd_t *cmd_base = cmds;
 	uint32_t total = 0, i, n = cmd_count;
-	int s, last_s = strips - 1;
+	int up = BAND_SHIFT - strip_shift, last_s = strips - 1, bands = (last_s >> up) + 1, b;
 
 	if (n > 0xffffu)
 		return 0;
 	memset(needs_index, zoom_fsz != 0x10000, (size_t)strips);
-	memset(bucket_start, 0, (size_t)(strips + 1) * sizeof(bucket_start[0]));
+	memset(bucket_start, 0, (size_t)(bands + 1) * sizeof(bucket_start[0]));
 	for (i = 0; i < n; i++) {
 		const draw_cmd_t *c = &cmd_base[i];
 		int s0 = c->s0, s1 = c->s1 <= last_s ? c->s1 : last_s;
 		if (s0 > s1)
 			continue;
 		if (__builtin_expect(c->kind == CMD_TILEMAP, 0)) {
-			for (s = s0; s <= s1; s++) {
-				if (!tilemap_in_strip(c, s * STRIP_ROWS,
-						s * STRIP_ROWS + STRIP_ROWS - 1))
+			for (b = s0 >> up; b <= s1 >> up; b++) {
+				if (!tilemap_in_strip(c, b * BAND_ROWS,
+						b * BAND_ROWS + BAND_ROWS - 1))
 					continue;
-				bucket_start[s + 1]++;
+				bucket_start[b + 1]++;
 				total++;
 			}
 		} else {
-			for (s = s0; s <= s1; s++)
-				bucket_start[s + 1]++;
 			if (c->flags & CMD_FLAG_BLEND)
 				memset(needs_index + s0, 1, (size_t)(s1 - s0 + 1));
+			s0 >>= up;
+			s1 >>= up;
+			for (b = s0; b <= s1; b++)
+				bucket_start[b + 1]++;
 			total += (uint32_t)(s1 - s0 + 1);
 		}
 	}
@@ -1747,27 +2413,27 @@ static int bucket_commands(int strips)
 		bucket_items = grown;
 		bucket_cap = total;
 	}
-	for (s = 0; s < strips; s++)
-		bucket_start[s + 1] += bucket_start[s];
+	for (b = 0; b < bands; b++)
+		bucket_start[b + 1] += bucket_start[b];
 	{
 		uint32_t fill[MAX_STRIPS];
 		uint16_t *items = bucket_items;
-		memcpy(fill, bucket_start, (size_t)strips * sizeof(fill[0]));
+		memcpy(fill, bucket_start, (size_t)bands * sizeof(fill[0]));
 		for (i = 0; i < n; i++) {
 			const draw_cmd_t *c = &cmd_base[i];
 			int s0 = c->s0, s1 = c->s1 <= last_s ? c->s1 : last_s;
 			if (s0 > s1)
 				continue;
 			if (__builtin_expect(c->kind == CMD_TILEMAP, 0)) {
-				for (s = s0; s <= s1; s++) {
-					if (!tilemap_in_strip(c, s * STRIP_ROWS,
-							s * STRIP_ROWS + STRIP_ROWS - 1))
+				for (b = s0 >> up; b <= s1 >> up; b++) {
+					if (!tilemap_in_strip(c, b * BAND_ROWS,
+							b * BAND_ROWS + BAND_ROWS - 1))
 						continue;
-					items[fill[s]++] = (uint16_t)i;
+					items[fill[b]++] = (uint16_t)i;
 				}
 			} else {
-				for (s = s0; s <= s1; s++)
-					items[fill[s]++] = (uint16_t)i;
+				for (b = s0 >> up; b <= s1 >> up; b++)
+					items[fill[b]++] = (uint16_t)i;
 			}
 		}
 	}
@@ -1778,10 +2444,37 @@ static int bucket_commands(int strips)
 static CPS3_STRIP_CODE void strip_lines(int s)
 {
 	main_target.y0 = s * STRIP_ROWS;
-	main_target.y1 = main_target.y0 + STRIP_ROWS - 1;
-	if (main_target.y1 > gfx_max_y)
-		main_target.y1 = gfx_max_y;
+	main_target.y1 = last_line(main_target.y0, STRIP_ROWS);
 	main_target.origin = main_target.y0;
+}
+
+/* band b on the main CPU: at once, or strip by strip if it blends */
+static CPS3_STRIP_NOINLINE void draw_band(uint16_t *out, int pitch, int b, uint64_t *tm, uint64_t *rs)
+{
+	int y0 = b << BAND_SHIFT, y1 = last_line(y0, BAND_ROWS);
+	int s = y0 >> strip_shift, s1 = y1 >> strip_shift;
+	uint64_t u0;
+
+	if (!band_blends(y0)) {
+		draw_direct(&main_strip, out, pitch, y0, y1, tm);
+		return;
+	}
+	for (; s <= s1; s++) {
+		strip_lines(s);
+		if (!needs_index[s]) {
+			draw_direct(&main_strip, out, pitch, main_target.y0, main_target.y1, tm);
+			continue;
+		}
+		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
+		strip_clear(main_target.y1 - main_target.y0 + 1);
+		if (cps3_profile_clock)
+			*rs += cps3_profile_clock() - u0;
+		draw_indexed(&main_strip, &main_target, tm);
+		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
+		resolve_strip(out, pitch, main_target.y0, main_target.y1);
+		if (cps3_profile_clock)
+			*rs += cps3_profile_clock() - u0;
+	}
 }
 
 /* S: the frame's lines must not share cache lines between the processors */
@@ -1791,7 +2484,8 @@ static int split_frame_fits(const uint16_t *out, int pitch)
 		!(((uintptr_t)out | ((uintptr_t)pitch * sizeof(uint16_t))) & (CPS3_CACHE_LINE - 1));
 }
 
-/* S once-per-frame completion and cold fallback, outside the strip loop. */
+/* S once-per-frame completion and cold fallback, outside the strip loop:
+   the second processor has the strips from 'stop' on. */
 static CPS3_NOINLINE void render_split_finish(uint16_t *out, int pitch, int strips,
 	int stop, uint64_t *tm, uint64_t *rs)
 {
@@ -1816,7 +2510,7 @@ static CPS3_NOINLINE void render_split_finish(uint16_t *out, int pitch, int stri
 		for (s = stop; s < strips; s++) {
 			strip_lines(s);
 			strip_clear(main_target.y1 - main_target.y0 + 1);
-			draw_strip(&main_target, s, tm);
+			draw_indexed(&main_strip, &main_target, tm);
 			resolve_strip(out, pitch, main_target.y0, main_target.y1);
 		}
 	}
@@ -1824,34 +2518,18 @@ static CPS3_NOINLINE void render_split_finish(uint16_t *out, int pitch, int stri
 	cps3_profile.split_strips += (uint32_t)strips;
 }
 
-/* S on the main CPU, the second processor's job posted: strips from the
+/* S on the main CPU, the second processor's job posted: bands from the
    top as A draws them until they meet the second processor's */
 static CPS3_STRIP_NOINLINE void render_split(uint16_t *out, int pitch, int strips, uint64_t *tm, uint64_t *rs)
 {
-	int s;
-	uint64_t u0;
+	int b, bands = split.bands;
 
 	main_target.base = strip_buf;
 	main_target.pitch = strip_pitch;
-	for (s = 0; s < strips; s++) {
-		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-		if (!split_claim(s))
-			break;
-		strip_lines(s);
-		if (!needs_index[s]) {
-			draw_direct(out, pitch, s, main_target.y0, main_target.y1, tm);
-			continue;
-		}
-		strip_clear(main_target.y1 - main_target.y0 + 1);
-		if (cps3_profile_clock)
-			*rs += cps3_profile_clock() - u0;
-		draw_strip(&main_target, s, tm);
-		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-		resolve_strip(out, pitch, main_target.y0, main_target.y1);
-		if (cps3_profile_clock)
-			*rs += cps3_profile_clock() - u0;
-	}
-	render_split_finish(out, pitch, strips, s, tm, rs);
+	for (b = 0; b < bands && split_claim(b); b++)
+		draw_band(out, pitch, b, tm, rs);
+	b *= BAND_STRIPS;
+	render_split_finish(out, pitch, strips, b < strips ? b : strips, tm, rs);
 }
 
 /* the tilemaps' line below a zoomed frame's area, which FBNeo's
@@ -1915,8 +2593,10 @@ static int render_strips(uint16_t *out, int pitch)
 		cmd_count = 0;
 		memset(bucket_start, 0, sizeof(bucket_start));
 	}
-	/* the text layer's cells, before the second processor is told of the
-	   frame (it reads them) */
+	/* the tilemaps' registers and the text layer's cells, before the second
+	   processor is told of the frame (it reads them) */
+	strip_state_reset(&main_strip);
+	map_layers_setup();
 	text_strip_us = 0;
 	if (!zoomed) {
 		uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
@@ -1930,10 +2610,10 @@ static int render_strips(uint16_t *out, int pitch)
 	if (resolve_variant == RESOLVE_S && second_cpu && split_frame_fits(out, pitch)) {
 		split.out = out;
 		split.pitch = pitch;
-		split.strips = strips;
+		split.bands = (gfx_max_y + BAND_ROWS) >> BAND_SHIFT;
 		split_gone = 0;
 		main_target.strip = 1;
-		if (second_cpu->split_begin(second_cpu->ctx, strips, &split_main)) {
+		if (second_cpu->split_begin(second_cpu->ctx, split.bands, &split_main)) {
 			render_split(out, pitch, strips, &tm, &rs);
 			goto drawn;
 		}
@@ -1957,45 +2637,28 @@ static int render_strips(uint16_t *out, int pitch)
 	}
 
 	main_target.strip = 1;
-	main_target.base = offload ? resolve_frame.buffers[0] : strip_buf;
+	main_target.base = strip_buf;
 	main_target.pitch = strip_pitch;
-	for (s = 0; s < strips; s++) {
+	if (!offload)
+		for (s = 0; s < strips; s += BAND_STRIPS)
+			draw_band(out, pitch, s / BAND_STRIPS, &tm, &rs);
+	for (s = 0; offload && s < strips; s++) {
+		uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
+
 		strip_lines(s);
-		if (!offload && !needs_index[s]) {
-			draw_direct(out, pitch, s, main_target.y0, main_target.y1, &tm);
-			continue;
-		}
-		if (offload) {
-			uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-
-			/* the buffer free again, its lines made zero */
-			main_target.base = resolve_frame.buffers[s % CPS3_RESOLVE_BUFFERS];
-			if (s >= CPS3_RESOLVE_BUFFERS)
-				second_cpu->wait(second_cpu->ctx, s - CPS3_RESOLVE_BUFFERS);
-			strip_clear_at(main_target.base, main_target.y1 - main_target.y0 + 1);
-			if (cps3_profile_clock)
-				rs += cps3_profile_clock() - u0;
-		} else {
-			uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-			strip_clear(main_target.y1 - main_target.y0 + 1);
-			if (cps3_profile_clock)
-				rs += cps3_profile_clock() - u0;
-		}
-		draw_strip(&main_target, s, &tm);
-		if (offload) {
-			uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-
-			strip_hand_over(main_target.base, main_target.y1 - main_target.y0 + 1);
-			second_cpu->ready(second_cpu->ctx, s);
-			if (cps3_profile_clock)
-				rs += cps3_profile_clock() - u0;
-		} else {
-			uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
-
-			resolve_strip(out, pitch, main_target.y0, main_target.y1);
-			if (cps3_profile_clock)
-				rs += cps3_profile_clock() - u0;
-		}
+		/* the buffer free again, its lines made zero */
+		main_target.base = resolve_frame.buffers[s % CPS3_RESOLVE_BUFFERS];
+		if (s >= CPS3_RESOLVE_BUFFERS)
+			second_cpu->wait(second_cpu->ctx, s - CPS3_RESOLVE_BUFFERS);
+		strip_clear_at(main_target.base, main_target.y1 - main_target.y0 + 1);
+		if (cps3_profile_clock)
+			rs += cps3_profile_clock() - u0;
+		draw_indexed(&main_strip, &main_target, &tm);
+		u0 = cps3_profile_clock ? cps3_profile_clock() : 0;
+		strip_hand_over(main_target.base, main_target.y1 - main_target.y0 + 1);
+		second_cpu->ready(second_cpu->ctx, s);
+		if (cps3_profile_clock)
+			rs += cps3_profile_clock() - u0;
 	}
 	if (offload) {
 		uint64_t u0 = cps3_profile_clock ? cps3_profile_clock() : 0;

@@ -112,7 +112,7 @@ static void file_read_with_progress(uint8_t *buf, size_t length)
 	Search and Open File from ZIP File
 --------------------------------------------------------*/
 
-rom_file_open_result_t file_open(const char *fname1, const char *fname2, const uint32_t crc, char *fname)
+rom_file_open_result_t file_open(const char *fname1, const char *fname2, const uint32_t crc)
 {
 	int i;
 	zip_entry_info_t info;
@@ -133,20 +133,12 @@ rom_file_open_result_t file_open(const char *fname1, const char *fname2, const u
 		{
 			if (zip_archive_find_crc(&rom_archive, crc, &info))
 			{
-				if (fname)
-					strcpy(fname, info.name);
 				if (zip_entry_open(&rom_archive, info.name, &rom_entry))
 				{
 					return ROM_FILE_OPEN_OK;
 				}
 				zip_archive_close(&rom_archive);
 				return ROM_FILE_OPEN_NOT_FOUND;
-			}
-
-			if (fname && zip_archive_stat(&rom_archive, fname, &info))
-			{
-				zip_archive_close(&rom_archive);
-				return ROM_FILE_OPEN_CRC_MISMATCH;
 			}
 
 			zip_archive_close(&rom_archive);
@@ -164,10 +156,13 @@ rom_file_open_result_t file_open(const char *fname1, const char *fname2, const u
 	Close File
 --------------------------------------------------------*/
 
-void file_close(void)
+/* 0 if the whole file was read and does not have the CRC32 the ZIP gives */
+int file_close(void)
 {
-	zip_entry_close(&rom_entry);
+	int ok = zip_entry_close(&rom_entry);
+
 	zip_archive_close(&rom_archive);
+	return ok;
 }
 
 

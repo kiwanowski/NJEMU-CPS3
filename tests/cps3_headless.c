@@ -137,6 +137,22 @@ static uint8_t *find_rom(char **dirs, int ndirs, const char *name, uint32_t *siz
 	return NULL;
 }
 
+/* as in the set's table */
+static uint32_t crc32_of(const uint8_t *p, uint32_t size)
+{
+	static uint32_t table[256];
+	uint32_t c, i, k;
+
+	for (i = 0; i < 256; i++) {
+		for (c = i, k = 0; k < 8; k++)
+			c = c & 1 ? c >> 1 ^ 0xedb88320 : c >> 1;
+		table[i] = c;
+	}
+	for (c = 0xffffffff, i = 0; i < size; i++)
+		c = table[(c ^ p[i]) & 0xff] ^ c >> 8;
+	return ~c;
+}
+
 static void write_ppm(const char *path, const uint16_t *fb, int pitch, int w, int h)
 {
 	FILE *f = fopen(path, "wb");
@@ -238,6 +254,8 @@ int main(int argc, char **argv)
 		}
 		if (size != game->roms[i].size)
 			fprintf(stderr, "warning: %s size %u, expected %u\n", game->roms[i].name, size, game->roms[i].size);
+		else if (crc32_of(data, size) != game->roms[i].crc)	/* sets share names */
+			fprintf(stderr, "warning: %s is another set's file\n", game->roms[i].name);
 		if (size > game->roms[i].size)
 			size = game->roms[i].size;
 		if (pin_mb >= 0 && game->roms[i].type == CPS3_ROM_GFX) {

@@ -16,23 +16,13 @@ void drc_cmn_cleanup(void);
 #define BITMASK6(v0,v1,v2,v3,v4,v5) (BITMASK5(v0,v1,v2,v3,v4) | (1 << (v5)))
 #define BITRANGE(v0,v1) (BITMASK1(v1+1)-BITMASK1(v0)) // set with v0..v1
 
-// binary search approach, since we don't have CLZ on ARM920T
+// NJEMU: code for all bits set in mask, lowest first. Code may change mask,
+// the loop ends when it is 0
 #define FOR_ALL_BITS_SET_DO(mask, bit, code) { \
-  u32 __mask = mask; \
-  for (bit = 0; bit < 32 && mask; bit++, __mask >>= 1) { \
-    if (!(__mask & 0xffff)) \
-      bit += 16,__mask >>= 16; \
-    if (!(__mask & 0xff)) \
-      bit += 8, __mask >>= 8; \
-    if (!(__mask & 0xf)) \
-      bit += 4, __mask >>= 4; \
-    if (!(__mask & 0x3)) \
-      bit += 2, __mask >>= 2; \
-    if (!(__mask & 0x1)) \
-      bit += 1, __mask >>= 1; \
-    if (__mask & 0x1) { \
-      code; \
-    } \
+  u32 __mask; \
+  for (__mask = mask; __mask && (mask); __mask &= __mask-1) { \
+    bit = __builtin_ctz(__mask); \
+    code; \
   } \
 }
 

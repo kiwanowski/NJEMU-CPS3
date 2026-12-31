@@ -6,9 +6,12 @@
  *
  ******************************************************************************/
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 #include <miniz.h>
 
@@ -16,9 +19,19 @@
 
 #define ZIP_ENTRY_BYTE_CACHE_SIZE 4096
 
+/* An archive is read in whole blocks of its file, to memory that starts on a
+   cache line: anything else takes the PSP longer. */
+#define ZIP_BLOCK_SIZE 0x10000
+#define ZIP_BLOCK_ALIGN 64
+
 typedef struct zip_archive_state_t
 {
     mz_zip_archive archive;
+    int fd;
+    unsigned char *memory;
+    unsigned char *block;       /* in memory: the last block read */
+    mz_uint64 block_start;      /* its place in the file */
+    size_t block_size;          /* 0: there is none */
 } zip_archive_state_t;
 
 typedef struct zip_entry_state_t
@@ -45,9 +58,59 @@ static bool zip_entry_info_from_stat(const mz_zip_archive_file_stat *stat,
     return true;
 }
 
+/* What miniz asks for. Not from a FILE: the PSP's C library knows only -1 as an
+   error, and fseek() took the firmware's other error codes for a place in the
+   file. If the PSP fell asleep while an archive was opened, the program
+   crashed. */
+static size_t zip_archive_read(void *opaque, mz_uint64 offset, void *dst, size_t size)
+{
+    zip_archive_state_t *state = opaque;
+    size_t done = 0;
+
+    while (done < size)
+    {
+        const size_t skip = (size_t)((offset + done) % ZIP_BLOCK_SIZE);
+        const mz_uint64 start = offset + done - skip;
+        size_t length;
+
+        if (state->block_size == 0 || state->block_start != start)
+        {
+            ssize_t result;
+
+            state->block_size = 0;
+            if (lseek(state->fd, (off_t)start, SEEK_SET) != (off_t)start)
+                break;
+            result = read(state->fd, state->block, ZIP_BLOCK_SIZE);
+            if (result <= 0)
+                break;
+            state->block_start = start;
+            state->block_size = (size_t)result;
+        }
+        if (skip >= state->block_size)
+            break;
+
+        length = state->block_size - skip;
+        if (length > size - done)
+            length = size - done;
+        memcpy((unsigned char *)dst + done, state->block + skip, length);
+        done += length;
+    }
+
+    return done;
+}
+
+static void zip_archive_free(zip_archive_state_t *state)
+{
+    if (state->fd >= 0)
+        close(state->fd);
+    free(state->memory);
+    free(state);
+}
+
 bool zip_archive_open(zip_archive_t *archive, const char *path)
 {
     zip_archive_state_t *state;
+    off_t size;
 
     if (archive == NULL || path == NULL || archive->state != NULL)
         return false;
@@ -56,14 +119,30 @@ bool zip_archive_open(zip_archive_t *archive, const char *path)
     if (state == NULL)
         return false;
 
-    if (!mz_zip_reader_init_file(&state->archive, path, 0))
-    {
-        free(state);
-        return false;
-    }
+    state->fd = open(path, O_RDONLY);
+    if (state->fd < 0)
+        goto error;
+    size = lseek(state->fd, 0, SEEK_END);
+    if (size <= 0)
+        goto error;
+
+    state->memory = malloc(ZIP_BLOCK_SIZE + ZIP_BLOCK_ALIGN - 1);
+    if (state->memory == NULL)
+        goto error;
+    state->block = state->memory +
+        (0 - (uintptr_t)state->memory) % ZIP_BLOCK_ALIGN;
+
+    state->archive.m_pRead = zip_archive_read;
+    state->archive.m_pIO_opaque = state;
+    if (!mz_zip_reader_init(&state->archive, (mz_uint64)size, 0))
+        goto error;
 
     archive->state = state;
     return true;
+
+error:
+    zip_archive_free(state);
+    return false;
 }
 
 void zip_archive_close(zip_archive_t *archive)
@@ -77,7 +156,7 @@ void zip_archive_close(zip_archive_t *archive)
     if (state != NULL)
     {
         mz_zip_reader_end(&state->archive);
-        free(state);
+        zip_archive_free(state);
     }
 
     memset(archive, 0, sizeof(*archive));
@@ -251,8 +330,11 @@ bool zip_entry_close(zip_entry_t *entry)
         complete = state->bytes_read >= state->size;
         if (state->reader != NULL)
         {
-            mz_bool reader_ok = mz_zip_reader_extract_iter_free(state->reader);
-            ok = !complete || reader_ok != 0;
+            /* The CRC of what was read decides, not the reader's own result:
+               that also fails if the read ended just before the end mark of
+               the compressed data. */
+            ok = !complete || state->reader->file_crc32 == state->crc32;
+            mz_zip_reader_extract_iter_free(state->reader);
         }
         free(state->byte_cache);
         free(state);

@@ -49,7 +49,7 @@ void sh2_drc_flush_all(void);
 #define OF_DELAY_LOOP (2 << 2)
 #define OF_POLL_LOOP  (3 << 2)
 
-u16 scan_block(u32 base_pc, int is_slave, u8 *op_flags, u32 *end_pc,
+u64 scan_block(u32 base_pc, int is_slave, u8 *op_flags, u32 *end_pc,
 		u32 *base_literals, u32 *end_literals);
 
 #if defined(DRC_SH2) && defined(__GNUC__) && !defined(__clang__)

@@ -34,6 +34,9 @@ extern SH2 sh2s[2];
 #ifndef SH2_HOST_RAM_FASTPATH
 #define SH2_HOST_RAM_FASTPATH 1
 #endif
+/* The address bits that are decoded. The others select the cache-through area
+   (0x20000000) or a mirror (0x08000000, 0x10000000) of the same memory. */
+#define SH2_HOST_ADDR_MASK     0xc7ffffff
 #define SH2_HOST_RAM_SIZE      0x80000              /* power of two */
 #define SH2_HOST_RAM_MASK      (SH2_HOST_RAM_SIZE - 1)
 #define SH2_HOST_IS_RAM(a)     (((a) & 0xc7f80000) == 0x02000000)
@@ -59,16 +62,18 @@ void REGPARM(3) sh2_host_write8(u32 a, u32 d, SH2 *sh2);
 void REGPARM(3) sh2_host_write16(u32 a, u32 d, SH2 *sh2);
 void REGPARM(3) sh2_host_write32(u32 a, u32 d, SH2 *sh2);
 
-/* opcode fetch; differs from sh2_host_read16 only when code and data views
-   of the same address differ (see sh2_host_split_code_data) */
+/* opcode fetch; differs from sh2_host_read16 only where the code and data
+   views of the same address differ: in the DA, which is fetched decrypted but
+   read as stored, and in ROM if sh2_host_split_code_data is set */
 u32 REGPARM(2) sh2_host_fetch16(u32 a, SH2 *sh2);
-/* nonzero when data reads from code memory must not use the code view
-   returned by sh2_host_get_mem_ptr (CPS3 sets whose program flash is
-   fetched decrypted but read as stored) */
+/* nonzero when data reads from ROM must not use the code view returned by
+   sh2_host_get_mem_ptr (CPS3 sets whose program flash is fetched decrypted
+   but read as stored) */
 extern int sh2_host_split_code_data;
 
 /* host pointer to directly mapped memory containing a, or (void *)-1.
-   Used for code fetch; for data only when sh2_host_split_code_data is 0 */
+   Used for code fetch, and for data except in the DA and, when
+   sh2_host_split_code_data is set, in ROM */
 void *sh2_host_get_mem_ptr(u32 a, u32 *mask, SH2 *sh2);
 /* nonzero if a is in read-only memory whose contents may be constant-folded */
 int sh2_host_mem_is_rom(u32 a, SH2 *sh2);

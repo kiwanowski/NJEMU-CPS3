@@ -305,38 +305,36 @@ enum { RB_SRL=0, RB_ROTR=1 };
 		ptr = (void *)((u8 *)(ptr) + sizeof(u32)); \
 	} while (0)
 
-// FIFO for some instructions, for delay slot handling
+// NJEMU: up to FSZ of the last insns can still be moved to a delay slot, but
+// none before emith_fence. They used to be kept in a FIFO, and written later
 #define	FSZ	4
-static u32 emith_last_insns[FSZ];
-static unsigned emith_last_idx, emith_last_cnt;
-
-#define EMIT_PUSHOP() \
-	do { \
-		if (emith_last_cnt > 0) { \
-			u32 *p = (u32 *)tcache_ptr - emith_last_cnt; \
-			int idx = (emith_last_idx - emith_last_cnt+1) %FSZ; \
-			EMIT_PTR(p, emith_last_insns[idx]);\
-			emith_last_cnt --; \
-		} \
-	} while (0)
+static u32 *emith_fence;
 
 #define EMIT(op) \
 	do { \
-		if (emith_last_cnt >= FSZ) EMIT_PUSHOP(); \
-		tcache_ptr = (void *)((u32 *)tcache_ptr + 1); \
-		emith_last_idx = (emith_last_idx+1) %FSZ; \
-		emith_last_insns[emith_last_idx] = op; \
-		emith_last_cnt ++; \
+		EMIT_PTR(tcache_ptr, op); \
 		COUNT_OP; \
 	} while (0)
 
+// NJEMU: where the last compare or shift left a copy of T, see emith_t_copy()
+static void *emith_t_pos;	// end of the insns setting it, NULL: none
+static int emith_t_reg, emith_t_inv;	// register, and if it holds !T
+
 #define emith_flush() \
 	do { \
-		while (emith_last_cnt) EMIT_PUSHOP(); \
+		emith_fence = (u32 *)tcache_ptr; \
 		emith_flg_hint = _FHV|_FHC; \
+		emith_t_pos = NULL; \
 	} while (0)
 
-#define emith_insn_ptr()	(u8 *)((u32 *)tcache_ptr - emith_last_cnt)
+// first insn which can still be moved
+static u32 *emith_insn_window(void)
+{
+	u32 *p = (u32 *)tcache_ptr - FSZ;
+	return p > emith_fence ? p : emith_fence;
+}
+
+#define emith_insn_ptr()	((u8 *)emith_insn_window())
 
 // delay slot stuff
 static int emith_is_j(u32 op)	// J, JAL
@@ -408,8 +406,33 @@ static int emith_b_isswap(u32 bop, u32 lop)
 	return 0;
 }
 
+// NJEMU: loads and stores, at least one a store, which might use the same
+// memory: the context isn't used by others, and one base has no aliases
+static int emith_mem_conflict(u32 op1, u32 op2)
+{
+	int b1 = (op1>>21) & 0x1f, b2 = (op2>>21) & 0x1f;
+
+	if ((op1>>30) != 2 || (op2>>30) != 2 || !((op1|op2) & (1<<29)))
+		return 0;
+	if (b1 == b2)
+		return ((op1 ^ op2) & 0xfffc) == 0;
+	return b1 != CONTEXT_REG && b2 != CONTEXT_REG;
+}
+
+// NJEMU: multiply, divide, and moves from and to HI and LO. They depend on each
+// other through these two registers
+static int emith_is_lohi(u32 op)
+{
+	return (op>>26) == OP__FN && ((op & 070) == FN_MULT ||
+				      (op & 074) == FN_MFHI);
+}
+
 static int emith_insn_swappable(u32 op1, u32 op2)
 {
+	if (emith_mem_conflict(op1, op2))
+		return 0;
+	if (emith_is_lohi(op1) && emith_is_lohi(op2))
+		return 0;
 	if (emith_rd(op1) != emith_rd(op2) &&
 	    emith_rs(op1) != emith_rd(op2) && emith_rt(op1) != emith_rd(op2) &&
 	    emith_rs(op2) != emith_rd(op1) && emith_rt(op2) != emith_rd(op1))
@@ -420,38 +443,30 @@ static int emith_insn_swappable(u32 op1, u32 op2)
 // emit branch, trying to fill the delay slot with one of the last insns
 static void *emith_branch(u32 op)
 {
-	unsigned idx = emith_last_idx, ds = idx;
-	u32 bop = 0, sop;
-	void *bp;
-	int i, j, s;
+	u32 *first = emith_insn_window(), *end = (u32 *)tcache_ptr;
+	u32 *p = end, *q, bop = 0, sop = MIPS_NOP;
 
 	// check for ds insn; older mustn't interact with newer ones to overtake
-	for (i = 0; i < emith_last_cnt && !bop; i++) {
-		ds = (idx-i)%FSZ;
-		sop = emith_last_insns[ds];
-		for (j = i, s = 1; j > 0 && s; j--)
-			s = emith_insn_swappable(emith_last_insns[(ds+j)%FSZ], sop);
-		if (s)
+	while (p > first && !bop) {
+		sop = *--p;
+		for (q = p+1; q < end && emith_insn_swappable(*q, sop); q++) ;
+		if (q == end)
 			bop = emith_b_isswap(op, sop);
 	}
 
-	// flush FIFO, but omit delay slot insn
-	tcache_ptr = (void *)((u32 *)tcache_ptr - emith_last_cnt);
-	idx = (idx-emith_last_cnt+1)%FSZ;
-	for (i = emith_last_cnt; i > 0; i--, idx = (idx+1)%FSZ)
-		if (!bop || idx != ds)
-			EMIT_PTR(tcache_ptr, emith_last_insns[idx]);
-	emith_last_cnt = 0;
+	if (bop) { // can swap: move it behind the branch
+		for (end--; p < end; p++)
+			p[0] = p[1];
+		op = bop;
+	} else
+		sop = MIPS_NOP;
 	// emit branch and delay slot
-	bp = tcache_ptr;
-	if (bop) { // can swap
-		EMIT_PTR(tcache_ptr, bop); COUNT_OP;
-		EMIT_PTR(tcache_ptr, emith_last_insns[ds]);
-	} else { // can't swap
-		EMIT_PTR(tcache_ptr, op); COUNT_OP;
-		EMIT_PTR(tcache_ptr, MIPS_NOP); COUNT_OP;
-	}
-	return bp;
+	tcache_ptr = (void *)end;
+	EMIT(op);
+	EMIT(sop);
+	emith_fence = (u32 *)tcache_ptr;
+	emith_t_pos = NULL;
+	return end;
 }
 
 // if-then-else conditional execution helpers
@@ -524,6 +539,13 @@ static int emith_cmp_rs, emith_cmp_rt;	// registers used in cmp_r_r/cmp_r_imm
 static s32 emith_cmp_imm;		// immediate value used in cmp_r_imm
 enum { _FHC=1, _FHV=2 } emith_flg_hint;	// C/V flag usage hinted by compiler
 static int emith_flg_noV;		// V flag known not to be set
+static int emith_flg_nz = FNZ;		// NJEMU: register holding N and Z
+
+// N,Z are those of register r, which must be left alone until they are used
+#define emith_set_nz_flags(r) do { \
+	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_flg_nz = r; \
+} while (0)
 
 #define EMITH_HINT_COND(cond) do { \
 	/* only need to check cond>>1 since the lowest bit inverts the cond */ \
@@ -559,7 +581,7 @@ static void emith_set_arith_flags(int rd, int rs, int rt, s32 imm, int sub)
 
 	if (rd && rd != FNZ)
 		EMIT(MIPS_MOVE_REG(rd, FNZ));	// N,Z via result value in FNZ
-	emith_cmp_rs = emith_cmp_rt = -1;
+	emith_set_nz_flags(FNZ);
 }
 
 // since MIPS has less-than and compare-branch insns, handle cmp separately by
@@ -779,7 +801,7 @@ static void emith_set_compare_flags(int rs, int rt, s32 imm)
 #define emith_tst_r_r_ptr(d, s) do { \
 	if (d != s) { \
 		emith_and_r_r_r(FNZ, d, s); \
-		emith_cmp_rs = emith_cmp_rt = -1; \
+		emith_set_nz_flags(FNZ); \
 	} else	emith_cmp_rs = s, emith_cmp_rt = Z0; \
 } while (0)
 #define emith_tst_r_r(d, s) \
@@ -787,7 +809,7 @@ static void emith_set_compare_flags(int rs, int rt, s32 imm)
 
 #define emith_teq_r_r(d, s) do { \
 	emith_eor_r_r_r(FNZ, d, s); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(FNZ); \
 } while (0)
 
 #define emith_cmp_r_r(d, s) \
@@ -862,6 +884,7 @@ static void emith_pool_commit(int jumpover)
 		COUNT_OP;
 
 	tcache_ptr = (void *)((u8 *)pool + sz);
+	emith_fence = (u32 *)tcache_ptr;
 	literal_pindex = literal_iindex = 0;
 }
 
@@ -898,6 +921,7 @@ static void emith_move_ptr_imm(int r, uintptr_t imm)
 		// PC relative
 		emith_flush(); // next insn must not change its position at all
 		EMIT_PTR(tcache_ptr, MIPS_BCONDZ(MIPS_BLTL, Z0, 0)); // loads PC+8 into LR
+		emith_fence = (u32 *)tcache_ptr;
 		emith_move_imm(r, offs);
 		emith_add_r_r_r_ptr(r, LR, r);
 	} else if ((s32)imm != imm) {
@@ -910,6 +934,7 @@ static void emith_move_ptr_imm(int r, uintptr_t imm)
 		EMIT_PTR(tcache_ptr, MIPS_BCONDZ(MIPS_BLTL, Z0, 0)); // loads PC+8 into LR
 		literal_insn[literal_iindex++] = (u32 *)tcache_ptr;
 		EMIT_PTR(tcache_ptr, MIPS_OP_IMM(OP_LP, r, LR, idx*sizeof(uintptr_t) - 4));
+		emith_fence = (u32 *)tcache_ptr;
 	} else
 #endif
 		emith_move_imm(r, imm);
@@ -921,12 +946,12 @@ static void emith_move_ptr_imm(int r, uintptr_t imm)
 #define emith_move_r_imm(r, imm) \
 	emith_move_imm(r, (s32)(imm))
 
-#define emith_move_r_imm_s8_patchable(r, imm) \
-	EMIT(MIPS_ADD_IMM(r, Z0, (s8)(imm)))
-#define emith_move_r_imm_s8_patch(ptr, imm) do { \
+#define emith_move_r_imm_s16_patchable(r, imm) \
+	EMIT(MIPS_ADD_IMM(r, Z0, (s16)(imm)))
+#define emith_move_r_imm_s16_patch(ptr, imm) do { \
 	u32 *ptr_ = (u32 *)ptr; \
 	while (*ptr_ >> 26 != OP_ADDIU) ptr_++; \
-	EMIT_PTR(ptr_, (*ptr_ & 0xffff0000) | (u16)(s8)(imm)); \
+	EMIT_PTR(ptr_, (*ptr_ & 0xffff0000) | (u16)(s16)(imm)); \
 } while (0)
 
 // arithmetic, immediate - can only be ADDI[U], since SUBI[U] doesn't exist
@@ -935,6 +960,10 @@ static void emith_add_imm(int ptr, int rd, int rs, u32 imm)
 	if ((s16)imm == imm) {
 		if (imm || rd != rs)
 			EMIT(MIPS_OP_IMM(ptr ? OP_PADDIU:OP_ADDIU, rd,rs,imm));
+	} else if ((s32)imm < 0 && (s32)imm >= -0x10000) {
+		// NJEMU: as short as via AT, and leaves AT alone
+		EMIT(MIPS_OP_IMM(ptr ? OP_PADDIU:OP_ADDIU, rd,rs,-0x8000));
+		EMIT(MIPS_OP_IMM(ptr ? OP_PADDIU:OP_ADDIU, rd,rd,imm+0x8000));
 	} else if ((s32)imm  < 0) {
 		emith_move_r_imm(AT, -imm);
 		EMIT(MIPS_OP_REG((ptr ? FN_PSUBU:FN_SUBU),_, rd,rs,AT));
@@ -1000,8 +1029,13 @@ static void emith_add_imm(int ptr, int rd, int rs, u32 imm)
 	emith_add_r_r_imm(d, s, -(imm))
 
 #define emith_subf_r_r_imm(d, s, imm) do { \
-	emith_sub_r_r_imm(FNZ, s, imm); \
-	emith_set_arith_flags(d, s, -1, imm, 1); \
+	if (emith_flg_hint) { \
+		emith_sub_r_r_imm(FNZ, s, imm); \
+		emith_set_arith_flags(d, s, -1, imm, 1); \
+	} else {	/* only N,Z needed */ \
+		emith_sub_r_r_imm(d, s, imm); \
+		emith_set_nz_flags(d); \
+	} \
 } while (0)
 
 // logical, immediate
@@ -1032,7 +1066,7 @@ static void emith_log_imm(int op, int rd, int rs, u32 imm)
 
 #define emith_tst_r_imm(r, imm) do { \
 	emith_log_imm(OP_ANDI, FNZ, r, imm); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(FNZ); \
 } while (0)
 
 #define emith_and_r_r_imm(d, s, imm) \
@@ -1092,8 +1126,7 @@ static void emith_log_imm(int op, int rd, int rs, u32 imm)
 		emith_lsr(FC, _s, 31); \
 		emith_lsl(d, _s, 1); \
 	} \
-	emith_move_r_r(FNZ, d); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(d); \
 } while (0)
 
 #define emith_lsrf(d, s, cnt) do { \
@@ -1106,8 +1139,7 @@ static void emith_log_imm(int op, int rd, int rs, u32 imm)
 		emith_and_r_r_imm(FC, _s, 1); \
 		emith_lsr(d, _s, 1); \
 	} \
-	emith_move_r_r(FNZ, d); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(d); \
 } while (0)
 
 #define emith_asrf(d, s, cnt) do { \
@@ -1120,22 +1152,19 @@ static void emith_log_imm(int op, int rd, int rs, u32 imm)
 		emith_and_r_r_imm(FC, _s, 1); \
 		emith_asr(d, _s, 1); \
 	} \
-	emith_move_r_r(FNZ, d); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(d); \
 } while (0)
 
 #define emith_rolf(d, s, cnt) do { \
 	emith_rol(d, s, cnt); \
 	emith_and_r_r_imm(FC, d, 1); \
-	emith_move_r_r(FNZ, d); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(d); \
 } while (0)
 
 #define emith_rorf(d, s, cnt) do { \
 	emith_ror(d, s, cnt); \
 	emith_lsr(FC, d, 31); \
-	emith_move_r_r(FNZ, d); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(d); \
 } while (0)
 
 #define emith_rolcf(d) do { \
@@ -1143,8 +1172,7 @@ static void emith_log_imm(int op, int rd, int rs, u32 imm)
 	emith_lsl(d, d, 1); \
 	emith_or_r_r(d, FC); \
 	emith_move_r_r(FC, AT); \
-	emith_move_r_r(FNZ, d); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(d); \
 } while (0)
 
 #define emith_rorcf(d) do { \
@@ -1153,8 +1181,7 @@ static void emith_log_imm(int op, int rd, int rs, u32 imm)
 	emith_lsl(FC, FC, 31); \
 	emith_or_r_r(d, FC); \
 	emith_move_r_r(FC, AT); \
-	emith_move_r_r(FNZ, d); \
-	emith_cmp_rs = emith_cmp_rt = -1; \
+	emith_set_nz_flags(d); \
 } while (0)
 
 // signed/unsigned extend
@@ -1444,19 +1471,19 @@ static int emith_cond_check(int cond, int *r)
 	if (!b && emith_flg_noV) switch (cond) {
 	case DCOND_VS:	*r = Z0; b = MIPS_BNE; break;		// never
 	case DCOND_VC:	*r = Z0; b = MIPS_BEQ; break;		// always
-	case DCOND_LT:	*r = FNZ, b = MIPS_BLT;	break;		// N
-	case DCOND_GE:	*r = FNZ, b = MIPS_BGE;	break;		// !N
-	case DCOND_LE:	*r = FNZ, b = MIPS_BLE;	break;		// N || Z
-	case DCOND_GT:	*r = FNZ, b = MIPS_BGT;	break;		// !N && !Z
+	case DCOND_LT:	*r = emith_flg_nz, b = MIPS_BLT;	break;		// N
+	case DCOND_GE:	*r = emith_flg_nz, b = MIPS_BGE;	break;		// !N
+	case DCOND_LE:	*r = emith_flg_nz, b = MIPS_BLE;	break;		// N || Z
+	case DCOND_GT:	*r = emith_flg_nz, b = MIPS_BGT;	break;		// !N && !Z
 	}
 
 	// the full monty if no shortcut
 	if (!b) switch (cond) {
 	// conditions using NZ
-	case DCOND_EQ:	*r = FNZ; b = MIPS_BEQ; break;		// Z
-	case DCOND_NE:	*r = FNZ; b = MIPS_BNE; break;		// !Z
-	case DCOND_MI:	*r = FNZ; b = MIPS_BLT; break;		// N
-	case DCOND_PL:	*r = FNZ; b = MIPS_BGE; break;		// !N
+	case DCOND_EQ:	*r = emith_flg_nz; b = MIPS_BEQ; break;		// Z
+	case DCOND_NE:	*r = emith_flg_nz; b = MIPS_BNE; break;		// !Z
+	case DCOND_MI:	*r = emith_flg_nz; b = MIPS_BLT; break;		// N
+	case DCOND_PL:	*r = emith_flg_nz; b = MIPS_BGE; break;		// !N
 	// conditions using C
 	case DCOND_LO:	*r = FC; b = MIPS_BNE; break;		// C
 	case DCOND_HS:	*r = FC; b = MIPS_BEQ; break;		// !C
@@ -1464,14 +1491,14 @@ static int emith_cond_check(int cond, int *r)
 	case DCOND_LS:						// C || Z
 	case DCOND_HI:						// !C && !Z
 		EMIT(MIPS_ADD_IMM(AT, FC, -1)); // !C && !Z
-		EMIT(MIPS_AND_REG(AT, FNZ, AT));
+		EMIT(MIPS_AND_REG(AT, emith_flg_nz, AT));
 		*r = AT, b = (cond == DCOND_HI ? MIPS_BNE : MIPS_BEQ);
 		break;
 
 	// conditions using V
 	case DCOND_VS:						// V
 	case DCOND_VC:						// !V
-		EMIT(MIPS_XOR_REG(AT, FV, FNZ)); // V = Nt^Ns^Nd^C
+		EMIT(MIPS_XOR_REG(AT, FV, emith_flg_nz)); // V = Nt^Ns^Nd^C
 		EMIT(MIPS_LSR_IMM(AT, AT, 31));
 		EMIT(MIPS_XOR_REG(AT, AT, FC));
 		*r = AT, b = (cond == DCOND_VS ? MIPS_BNE : MIPS_BEQ);
@@ -1488,7 +1515,7 @@ static int emith_cond_check(int cond, int *r)
 		EMIT(MIPS_LSR_IMM(AT, FV, 31)); // Nd^V = Nt^Ns^C
 		EMIT(MIPS_XOR_REG(AT, FC, AT));
 		EMIT(MIPS_ADD_IMM(AT, AT, -1)); // !(Nd^V) && !Z
-		EMIT(MIPS_AND_REG(AT, FNZ, AT));
+		EMIT(MIPS_AND_REG(AT, emith_flg_nz, AT));
 		*r = AT, b = (cond == DCOND_GT ? MIPS_BNE : MIPS_BEQ);
 		break;
 	}
@@ -1510,8 +1537,10 @@ static int emith_cond_check(int cond, int *r)
 #define emith_jump_cond_patchable(cond, target) \
 	emith_jump_cond(cond, target)
 
+// NJEMU: forwards the reach is 4 bytes less if the insn before the branch goes
+// into its delay slot, as the branch is there then
 #define emith_jump_cond_inrange(target) \
-	((u8 *)target - (u8 *)tcache_ptr - 4 <   0x20000 && \
+	((u8 *)target - (u8 *)tcache_ptr <       0x20000 && \
 	 (u8 *)target - (u8 *)tcache_ptr - 4 >= -0x20000+0x10) //mind cond_check
 
 // NB: returns position of patch for cache maintenance
@@ -1527,7 +1556,7 @@ static int emith_cond_check(int cond, int *r)
 } while (0)
 
 #define emith_jump_patch_inrange(ptr, target) \
-	((u8 *)target - (u8 *)ptr - 4 <   0x20000 && \
+	((u8 *)target - (u8 *)ptr <       0x20000 && \
 	 (u8 *)target - (u8 *)ptr - 4 >= -0x20000+0x10) // mind cond_check
 #define emith_jump_patch_size() 4
 
@@ -1807,11 +1836,18 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
 	} else	EMIT(MIPS_INS_IMM(sr, srcr, 0, 10)); \
 } while (0)
 
+// NJEMU: T was just set from bit 0 of register r, or from its inverse
+#define emith_t_from(r, inv) \
+	(emith_t_reg = (r), emith_t_inv = (inv), emith_t_pos = tcache_ptr)
+
 #define emith_carry_to_t(sr, is_sub) do { \
 	if (__mips_isa_rev < 2) { \
 		emith_and_r_imm(sr, 0xfffffffe); \
 		emith_or_r_r(sr, FC); \
-	} else	EMIT(MIPS_INS_IMM(sr, FC, 0, 1)); \
+	} else { \
+		EMIT(MIPS_INS_IMM(sr, FC, 0, 1)); \
+		emith_t_from(FC, 0); \
+	} \
 } while (0)
 
 #define emith_t_to_carry(sr, is_sub) do { \
@@ -1831,9 +1867,21 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
 #define emith_invert_cond(cond) \
 	((cond) ^ 1)
 
+static void emith_set_t(int sr, int val)
+{
+  if (val)
+    emith_or_r_imm(sr, T);
+  else if (__mips_isa_rev < 2)
+    emith_bic_r_imm(sr, T);
+  else
+    EMIT(MIPS_INS_IMM(sr, Z0, 0, 1));
+}
+
+// NJEMU: with INS, emith_set_t_cond() replaces T and needs no cleared T
 static void emith_clr_t_cond(int sr)
 {
-  emith_bic_r_imm(sr, T);
+  if (__mips_isa_rev < 2)
+    emith_bic_r_imm(sr, T);
 }
 
 static void emith_set_t_cond(int sr, int cond)
@@ -1858,6 +1906,8 @@ static void emith_set_t_cond(int sr, int cond)
     if (r == Z0) {
       if (b == MIPS_BEQ || b == MIPS_BLE || b == MIPS_BGE)
         emith_or_r_imm(sr, T);
+      else if (__mips_isa_rev >= 2)
+        emith_set_t(sr, 0);
       return;
     } else if (r == FC)
       val++, inv = (b == MIPS_BEQ);
@@ -1880,13 +1930,19 @@ static void emith_set_t_cond(int sr, int cond)
       }
   }
   if (val) {
-    emith_or_r_r(sr, r);
+    if (__mips_isa_rev < 2)
+      emith_or_r_r(sr, r);
+    else
+      EMIT(MIPS_INS_IMM(sr, r, 0, 1));
     if (inv)
       emith_eor_r_imm(sr, T);
+    emith_t_from(r, inv);
     return;
   }
 
   // can't obtain result directly, use presumably slower jump !cond + or sr,T
+  if (__mips_isa_rev >= 2)
+    emith_set_t(sr, 0);
   b = emith_invert_branch(b);
   ptr = emith_branch(MIPS_BCONDZ(b, r, 0));
   emith_or_r_imm(sr, T);
@@ -1901,17 +1957,39 @@ static void emith_set_t_cond(int sr, int cond)
 
 #define emith_invalidate_t()
 
-static void emith_set_t(int sr, int val)
+// NJEMU: the register T was last set from, if it has kept its value and SR
+// its T since (the cycles and the polling bit don't matter), else -1
+static int emith_t_copy(int sr)
 {
-  if (val)
-    emith_or_r_imm(sr, T);
-  else
-    emith_bic_r_imm(sr, T);
+  u32 *p = emith_t_pos, *end = (u32 *)tcache_ptr;
+
+  if (p == NULL || end - p > 24)
+    return -1;
+  for (; p < end; p++) {
+    u32 op = *p;
+    int rd = emith_rd(op);
+
+    if (rd == emith_t_reg)
+      return -1;
+    if (rd == sr && !((op >> 26) == OP_ADDIU && !(op & 0xfff)) &&
+        !((op >> 26) == OP_ORI && !(op & T)))
+      return -1;
+  }
+  return emith_t_reg;
 }
+
+// NB: the condition is in a register, SR's cycles can still be changed
+#define EMITH_TST_T_KEEPS_CYCLES 1
 
 static int emith_tst_t(int sr, int tf)
 {
-  emith_tst_r_imm(sr, T);
+  int r = emith_t_copy(sr);
+
+  if (r >= 0) {
+    emith_cmp_r_r(r, Z0);
+    tf ^= emith_t_inv;
+  } else
+    emith_tst_r_imm(sr, T);
   return tf ? DCOND_NE: DCOND_EQ;
 }
 #endif

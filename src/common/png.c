@@ -335,6 +335,20 @@ cleanup:
 	Save PNG image
 --------------------------------------------------------*/
 
+/* a new file. An older picture is never replaced: -1 if there is something in it */
+static int open_new(const char *path)
+{
+	int fd = open(path, O_WRONLY|O_CREAT, 0777);
+
+	if (fd >= 0 && lseek(fd, 0, SEEK_END) != 0)
+	{
+		close(fd);
+		fd = -1;
+	}
+
+	return fd;
+}
+
 int save_png(const char *path)
 {
 	int fd;
@@ -342,7 +356,7 @@ int save_png(const char *path)
 
 	png_mem_init(0);
 
-	if ((fd = open(path, O_WRONLY|O_CREAT|O_TRUNC, 0777)) >= 0)
+	if ((fd = open_new(path)) >= 0)
 	{
 		if ((res = png_add_text("Software", APPNAME_STR " " VERSION_STR)))
 		{
@@ -355,9 +369,18 @@ int save_png(const char *path)
 			}
 		}
 
-		close(fd);
+		/* (the last of it may be written only now) */
+		if (close(fd) < 0 && res)
+		{
+			errormsg(1);
+			res = 0;
+		}
 		if (!res)
 			remove(path);
+	}
+	else
+	{
+		errormsg(1);
 	}
 
 	png_free_text_list();

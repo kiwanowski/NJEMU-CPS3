@@ -678,113 +678,146 @@ typedef struct char_dma_state {
 	uint32_t src, d, last;
 } char_dma_state_t;
 
-#if CPU_IS_LE
-#define CRAM_BE2_AT(p_) (*(uint8_t *)((uintptr_t)(p_) ^ 1u))
-#else
-#define CRAM_BE2_AT(p_) (*(p_))
+/* where a BE16 halfword has the byte of its even and of its odd offset */
+#define BE2_EVEN  (CPU_IS_LE ? 1 : 0)
+#define BE2_ODD   (CPU_IS_LE ? 0 : 1)
+
+/* The most dma_fast() writes past its limit: a literal, a dictionary entry of
+   a literal and a run of 64, and up to 7 bytes of padding, which later tokens
+   replace. */
+#define DMA_FAST_MARGIN (1 + 65 + 7)
+
+/* n copies of the byte v, at least one, from the first byte of the halfword
+   at dp on, or from its second (odd). Returns the address after them, not
+   counting the byte swap: its lowest bit says which byte comes next. */
+static inline __attribute__((always_inline)) uint8_t *dma_run(uint8_t *dp, uint32_t odd,
+	uint32_t n, uint32_t v)
+{
+	uint16_t h = (uint16_t)(v * 0x101);
+	uint8_t *end;
+
+	if (odd) {
+		dp[BE2_ODD] = (uint8_t)v;
+		dp += 2;
+		n--;
+	}
+	/* Half of the runs end in the first two halfwords. Longer ones go on
+	   eight bytes at a time. */
+	end = dp + n;
+	((uint16_t *)dp)[0] = h;
+	((uint16_t *)dp)[1] = h;
+	if (n > 4) {
+		dp += 4;
+		/* PSP GCC 15 otherwise adds a second word-store loop and tests
+		   its length and alignment on every run. */
+#if defined(__PSP__) && defined(__GNUC__) && __GNUC__ >= 15
+#pragma GCC novector
 #endif
+#pragma GCC unroll 0
+		do {
+			uint16_t *q = (uint16_t *)dp;
+			q[0] = h; q[1] = h; q[2] = h; q[3] = h;
+			dp += 8;
+		} while (dp < end);
+	}
+	return end;
+}
 
-/* A source byte emits at least one byte and at most two runs of 64.
-   Limit the output span by the remaining input too, so one comparison
-   suffices in the inner loop. At a page end this can take another pass
-   over the bytes left, without fetching or holding a second page. */
-#define DMA_FAST_MARGIN (2 * 64 + 7)
+/* A token with a run in it, as dma_run(): the source byte b, and p if b is a
+   dictionary entry. NULL, and nothing written, for the two kinds of entry
+   that no game has. */
+static inline __attribute__((always_inline)) uint8_t *dma_run_token(uint8_t *dp, uint32_t odd,
+	uint32_t b, uint32_t p)
+{
+	/* A run repeats the low six bits of the last literal. The byte before
+	   it has them: that is the literal itself or part of a run of it. */
+	uint32_t last = dp[odd ? BE2_EVEN : BE2_ODD - 2] & 0x3f;
+	uint8_t *end;
 
+	if (b < 0x80)
+		return dma_run(dp, odd, b - 0x3f, last);
+	if ((p >> 24) == DMA_PAIR_LR_FUSE)
+		return dma_run(dp, odd, (p >> 16) & 0xff, (p >> 8) & 0xff);
+	if ((p >> 24) != DMA_PAIR_RL)
+		return NULL;
+	end = dma_run(dp, odd, (p >> 16) & 0xff, last);
+	*(uint8_t *)MEM_BE2((uintptr_t)end) = (uint8_t)p;
+	return end + 1;
+}
+
+/* The decoder away from the ends of its output and of its source. It returns
+   when the output has reached 'limit' (it may write up to DMA_FAST_MARGIN
+   more), when at most one source byte is left before 'send', or at a token
+   it leaves to the caller. The byte before *offset must already be written.
+
+   Even and odd output offsets have a path each, so that both know where in
+   its halfword a byte goes: dp is the halfword, 'odd' says that its first
+   byte is written. A single literal, the most frequent token, goes on from
+   the even path to the odd one without a check in between.
+
+   One comparison checks both the output and the source: each source byte
+   makes at least one output byte. 'until' keeps one source byte in reserve,
+   as the even path may use two. */
 static inline __attribute__((always_inline)) void dma_fast(const dma_dict_t *dict,
 	uint8_t *cram, uint32_t *offset, uint32_t *last_byte, const uint8_t **src,
 	const uint8_t *send, uint32_t limit)
 {
 	const uint8_t *sp = *src;
-	uint8_t *dp = cram + *offset;
-	uint32_t last = *last_byte;
+	uint8_t *dp = cram + (*offset & ~1u), *end;
+	uint32_t odd = *offset & 1;
 
-	do {
+	while (send - sp > 1 && dp < cram + limit) {
 		uint32_t span = (uint32_t)(cram + limit - dp);
-		uint32_t available = (uint32_t)(send - sp);
+		uint32_t available = (uint32_t)(send - sp) - 1;
 		const uint8_t *until = dp + (available < span ? available : span);
 
 		do {
-			uint32_t b = *sp++, n, val, trail = 0xff;
+			uint32_t b, p = 0;
 
-			/* Keep the most common single case on the fall-through path. */
-			if (__builtin_expect(b < 0x40, 1)) {
-				CRAM_BE2_AT(dp) = (uint8_t)b;
-				last = b;
-				dp++;
-				continue;
-			}
-			if (b < 0x80) {
-				n = b - 0x3f;
-				val = last & 0x3f;
-			} else {
-				uint32_t p = dict->pair[b - 0x80];
-				uint32_t kind = p >> 24;
-
-				if (__builtin_expect((int32_t)p >= 0, 1)) {
-					/* Runs use only the low six bits. Extract the low
-					   byte once when returning the decoder state. */
-					last = p;
-					if (!((uintptr_t)dp & 1u)) {
-						*(uint16_t *)dp = (uint16_t)p;
-					} else {
-						/* At an odd BE16 offset the two literals land
-						   in adjacent halfwords. Both offsets are fixed. */
-						dp[CPU_IS_LE ? -1 : 0] = (uint8_t)(p >> 8);
-						dp[CPU_IS_LE ? 2 : 1] = (uint8_t)p;
-					}
+			if (!odd) {
+				b = *sp++;
+				if (__builtin_expect(b < 0x40, 1)) {
+					dp[BE2_EVEN] = (uint8_t)b;
+				} else if (b >= 0x80 && (int32_t)(p = dict->pair[b - 0x80]) >= 0) {
+					*(uint16_t *)dp = (uint16_t)p;
 					dp += 2;
 					continue;
+				} else {
+					end = dma_run_token(dp, 0, b, p);
+					if (!end) {
+						sp--;
+						goto out;
+					}
+					odd = (uint32_t)(uintptr_t)end & 1;
+					dp = end - odd;
+					continue;
 				}
-				n = (p >> 16) & 0xff;
-				if (kind == DMA_PAIR_LR_FUSE) {
-					last = (p >> 8) & 0xff;
-				} else if (kind == DMA_PAIR_RL) {
-					trail = p & 0xff;
-				} else if (kind == DMA_PAIR_LR_HI) {
-					last = (p >> 8) & 0xff;
-					CRAM_BE2_AT(dp) = (uint8_t)last;
-					dp++;
-				}
-				val = last & 0x3f;
 			}
-
-			/* Most runs need only two halfword stores after an odd
-			   leading byte. Longer runs continue eight bytes at a time.
-			   Later tokens replace up to seven bytes of padding inside
-			   DMA_FAST_MARGIN. The checked tail uses exact stores. */
-			{
-				uint8_t *end = dp + n;
-				uint16_t h = (uint16_t)(val * 0x101);
-
-				if ((uintptr_t)dp & 1u) {
-					dp[CPU_IS_LE ? -1 : 0] = (uint8_t)val;
-					dp++;
+			b = *sp++;
+			if (__builtin_expect(b < 0x40, 1)) {
+				dp[BE2_ODD] = (uint8_t)b;
+				dp += 2;
+				odd = 0;
+			} else if (b >= 0x80 && (int32_t)(p = dict->pair[b - 0x80]) >= 0) {
+				dp[BE2_ODD] = (uint8_t)(p >> 8);
+				dp[BE2_EVEN + 2] = (uint8_t)p;
+				dp += 2;
+				odd = 1;
+			} else {
+				end = dma_run_token(dp, 1, b, p);
+				if (!end) {
+					sp--;
+					odd = 1;
+					goto out;
 				}
-				((uint16_t *)dp)[0] = h;
-				((uint16_t *)dp)[1] = h;
-				dp += 4;
-				/* PSP GCC 15 otherwise adds a second word-store loop
-				   and tests its length and alignment on every run. */
-#if defined(__PSP__) && defined(__GNUC__) && __GNUC__ >= 15
-#pragma GCC novector
-#endif
-#pragma GCC unroll 0
-				while (dp < end) {
-					uint16_t *q = (uint16_t *)dp;
-					q[0] = h; q[1] = h; q[2] = h; q[3] = h;
-					dp += 8;
-				}
-				dp = end;
-			}
-			if (trail != 0xff) {
-				CRAM_BE2_AT(dp) = (uint8_t)trail;
-				last = trail;
-				dp++;
+				odd = (uint32_t)(uintptr_t)end & 1;
+				dp = end - odd;
 			}
 		} while (dp < until);
-	} while (dp < cram + limit && sp < send);
-	*offset = (uint32_t)(dp - cram);
-	*last_byte = last & 0xff;
+	}
+out:
+	*offset = (uint32_t)(dp - cram) + odd;
+	*last_byte = dp[odd ? BE2_EVEN : BE2_ODD - 2];
 	*src = sp;
 }
 
@@ -800,6 +833,7 @@ static void char_dma_run(uint32_t soffs, uint32_t d,
 	uint8_t *cram = cps3.cram;
 	const dma_dict_t *dict = read_dma_dict();
 	const uint8_t *table = dict->table, *sp = NULL, *send = NULL;
+	const uint32_t start = d;
 	uint32_t stop, take, take_stop, safe_stop, fast_stop;
 	/* the stop checked after a pair's first byte: never for a part */
 	uint32_t stop_mid;
@@ -864,7 +898,8 @@ static void char_dma_run(uint32_t soffs, uint32_t d,
 			soffs += n;
 		}
 		fast_lim = take < fast_stop ? take : fast_stop;
-		if (d < fast_lim) {
+		/* the first token below, as dma_fast() needs a byte before it */
+		if (d < fast_lim && d != start) {
 			dma_fast(dict, cram, &d, &last, &sp, send, fast_lim);
 			if (d >= take || sp == send)
 				continue;
@@ -1282,7 +1317,8 @@ static int split_run(const struct split_job *j, volatile uint32_t *w, const spli
 {
 	const split_table_t *t = &j->tables[e->table];
 	const uint8_t *table = t->table, *sp = NULL, *send = NULL;
-	uint32_t d = *pd, soffs = *psrc, last = *plast;
+	const uint32_t start = *pd;
+	uint32_t d = start, soffs = *psrc, last = *plast;
 	uint32_t take = take_stop > d ? d : 0xffffffff, stop_mid = part ? 0xffffffff : stop;
 	uint32_t fast_stop = stop > DMA_FAST_MARGIN ? stop - DMA_FAST_MARGIN : 0;
 	int ok = 1;
@@ -1325,7 +1361,7 @@ static int split_run(const struct split_job *j, volatile uint32_t *w, const spli
 			soffs += (uint32_t)(send - sp);
 		}
 		fast_lim = take < fast_stop ? take : fast_stop;
-		if (d < fast_lim) {
+		if (d < fast_lim && d != start) {
 			dma_fast(t, cram, &d, &last, &sp, send, fast_lim);
 			if (d >= take || sp == send)
 				continue;
@@ -1818,7 +1854,13 @@ static void split_take(uint32_t k)
 		int first = 1;
 
 		while (split_words[SPLIT_DONE] <= k) {
+			uint32_t served = split_served;
+
 			split_serve();
+			/* the time its page took to read, up to 5 s after the PSP has
+			   slept, is not the job's */
+			if (split_served != served)
+				first = 1;
 			if (!w || !w->job_pause(w->ctx, first)) {
 				split_failed = 1;
 				break;
@@ -2612,7 +2654,6 @@ static void REGPARM(3) prg_w32(u32 a, u32 d, SH2 *sh2)
 {
 	uint32_t offs = a & 0xfffffc;
 
-	(void)sh2;
 	flash_write(&cps3.main_flash, a & 0xffffff, d);
 	if (cps3.main_flash.flash_mode == FM_NORMAL) {
 		LOG("prg: write32 %08x=%08x", a, d);
@@ -2628,8 +2669,12 @@ static void REGPARM(3) prg_w32(u32 a, u32 d, SH2 *sh2)
 		else if (prg_upper_real())
 			be16_wr32(cps3.prg_hi, offs - CPS3_PRG_HALF, d);
 #ifdef DRC_SH2
-		if (cps3.cfg.use_drc)
+		if (cps3.cfg.use_drc) {
 			sh2_drc_flush_all();
+			/* the code that did this is still running: leave it, and what
+			   it is linked to, at the next block */
+			sh2_stop_run(sh2);
+		}
 #endif
 	}
 }
@@ -2847,11 +2892,13 @@ void REGPARM(3) sh2_host_write32(u32 a, u32 d, SH2 *sh2)
 int sh2_host_split_code_data;
 
 /* "special" sets (SFIII 2nd Impact) execute the decrypted program but read
-   data from the flash as stored */
+   data from the flash as stored; every set does so in the cache RAM */
 u32 REGPARM(2) sh2_host_fetch16(u32 a, SH2 *sh2)
 {
 	if (prg_split && a < 0x40000000 && ((a >> 25) & 3) == 3)
 		return prg_code16(a);
+	if (unlikely((a & 0xf0000000) == 0xc0000000))
+		return *(uint16_t *)(cps3.c000_d + (a & (CPS3_C000_SIZE - 2)));
 	return sh2_host_read16(a, sh2);
 }
 
@@ -2968,22 +3015,23 @@ static uint32_t find_idle_hook(uint32_t code, uint32_t *load_pc)
 }
 
 /* poll loop detection: the recompiler calls these after each read in a
-   detected busy-wait loop over directly mapped memory */
+   detected busy-wait loop over directly mapped memory, but not for constant
+   addresses in work RAM, which it reads in line. The first read after the
+   loop was entered has the flag for "not polling" set, and starts the count
+   of its turns. A turn takes nothing over from the one before but the value
+   read and T, Q and M of SR, so once eight have read the same address and not
+   left the loop, it repeats until an interrupt changes something. */
 static void poll_detect(u32 a, SH2 *sh2)
 {
 	u32 cycles_done = sh2_cycles_done(sh2);
-	u32 cycles_diff = cycles_done - cps3.poll_cycles;
 
-	a &= ~0x20000000;
-	if (a - (u32)cps3.poll_addr <= 3 && CYCLES_GE(20, cycles_diff)) {
-		if (!sh2_not_polling(sh2) && CYCLES_GT(cycles_diff, 2) && ++cps3.poll_cnt >= 7) {
-			cps3.poll_cnt = 0;
-			cps3.sh2_idle = 1;
-			sh2_end_run(sh2, 0);
-		}
-	} else {
+	if (sh2_not_polling(sh2) || a != (u32)cps3.poll_addr || cycles_done - cps3.poll_cycles > 20) {
 		cps3.poll_cnt = 0;
-		cps3.poll_addr = a & ~1;
+		cps3.poll_addr = a;
+	} else if (++cps3.poll_cnt >= 8) {
+		cps3.poll_cnt = 0;
+		cps3.sh2_idle = 1;
+		sh2_end_run(sh2, 0);
 	}
 	cps3.poll_cycles = cycles_done;
 	sh2_set_polling(sh2);

@@ -9,7 +9,8 @@
  * notes:
  * - tcache, block descriptor, block entry buffer overflows result in oldest
  *   blocks being deleted until enough space is available
- * - link and list element buffer overflows result in failure and exit
+ * - so does a lack of list elements (NJEMU); without a free link a jump goes
+ *   through the dispatcher
  * - jumps between blocks are tracked for SMC handling (in block_entry->links),
  *   except jumps from global to CPU-local tcaches
  *
@@ -91,8 +92,10 @@ static int insns_compiled, hash_collisions, host_insn_count;
 
 
 ///
+// NJEMU: dr_pc_base points into one memory, which goes from dr_pc_start up to
+// dr_pc_end. Its last insn can have its delay slot behind that.
 #define FETCH_OP(pc) \
-  dr_pc_base[(pc) / 2]
+  ((pc) < dr_pc_end ? dr_pc_base[(pc) / 2] : (u16)sh2_host_fetch16(pc, &sh2s[0]))
 
 #define FETCH32(a) \
   ((dr_pc_base[(a) / 2] << 16) | dr_pc_base[(a) / 2 + 1])
@@ -341,19 +344,28 @@ struct block_entry {
 #endif
 };
 
+// NJEMU: a translated block whose code was overwritten is used again when the
+// same code comes back. PicoDrive tells by a 16-bit sum of its words, which
+// stays the same when two of them change places: a routine copied over one
+// with two addresses or two constants the other way round ran as the old one.
+// 64 bits, since any two versions with the same hash would do that.
+#define CRC_ADD(crc, v)  ((crc) = ((crc) ^ (v)) * 0x100000001b3ull) // FNV-1a
+
 struct block_desc {
   u32 addr;                  // block start SH2 PC address
   u32 addr_lit;              // block start SH2 literal pool addr
-  int size;                  // ..of recompiled insns
-  int size_lit;              // ..of (insns+)literal pool
+  u16 size;                  // ..of recompiled insns
+  u16 size_lit;              // ..of (insns+)literal pool
   u8 *tcache_ptr;            // start address of block in cache
-  u16 crc;                   // crc of insns and literals
-  u16 active;                // actively used or deactivated?
+  u32 crc[2];                // hash of insns and literals (CRC_ADD), low half
+                             // first (a u64 would need 4 more bytes on MIPS32)
+  u16 entry_count;
+  u8 active;                 // actively used or deactivated?
+  u8 stack_known;            // NJEMU: stack_slow_count when translated
   struct block_list *list;
 #if (DRC_DEBUG & 2)
   int refcount;
 #endif
-  int entry_count;
   struct block_entry *entryp;
 };
 
@@ -431,8 +443,12 @@ static struct block_entry **hash_tables[TCACHE_BUFFERS];
 #else
 #define BLOCK_LIST_MAX_COUNT		(64*1024)
 #endif
+// NJEMU: what one block can need: one for each page
+#define BLOCK_LIST_RESERVE \
+  ((BLOCK_INSN_LIMIT * 2 + MAX_LITERAL_OFFSET) / INVAL_PAGE_SIZE + 2)
 static struct block_list *block_list_pool;
 static int block_list_pool_count;
+static int block_list_left;  // NJEMU: elements not in a list
 static struct block_list *blist_free;
 
 #if (DRC_DEBUG & 128)
@@ -475,15 +491,12 @@ typedef struct {
 
 // guest register tracking
 enum guest_reg_flags {
-  GRF_DIRTY  = 1 << 0, // reg has "dirty" value to be written to ctx
-  GRF_CONST  = 1 << 1, // reg has a constant
-  GRF_CDIRTY = 1 << 2, // constant not yet written to ctx
-  GRF_STATIC = 1 << 3, // reg has static mapping to vreg
-  GRF_PINNED = 1 << 4, // reg has pinned mapping to vreg
+  GRF_STATIC = 1 << 0, // reg has static mapping to vreg
+  GRF_PINNED = 1 << 1, // reg has pinned mapping to vreg
 };
 
 typedef struct {
-  u8 flags;     // guest flags: is constant, is dirty?
+  u8 flags;     // guest flags: is static or pinned?
   s8 sreg;      // cache reg for static mapping
   s8 vreg;      // cache_reg this is currently mapped to, -1 if not mapped
   s8 cnst;      // const index if this is constant
@@ -527,11 +540,18 @@ static const signed char regs_static[] = STATIC_SH2_REGS;
 
 #define CACHE_REGS \
     (ARRAY_SIZE(hregs_param)+ARRAY_SIZE(hregs_temp)+ARRAY_SIZE(hregs_saved)-1)
+#define CACHE_TEMPS /* the first ones */ \
+    (ARRAY_SIZE(hregs_param)+ARRAY_SIZE(hregs_temp))
 static cache_reg_t cache_regs[CACHE_REGS];
 
 static signed char reg_map_host[HOST_REGS];
 
 static guest_reg_t guest_regs[SH2_REGS];
+
+// NJEMU: more on the guest registers, as masks: this is needed for every insn
+static u32 rcache_regs_dirty;    // regs with "dirty" value to be written to ctx
+static u32 rcache_regs_const;    // regs with a constant
+static u32 rcache_regs_cdirty;   // ...not yet written to ctx
 
 // generated functions called from C, to be called only through host_call()
 static void REGPARM(1) (*sh2_drc_entry)(SH2 *sh2);
@@ -547,6 +567,7 @@ static u32  REGPARM(2) (*sh2_drc_dispatcher_call)(u32 pc);
 static void REGPARM(1) (*sh2_drc_dispatcher_return)(u32 pc);
 #endif
 static void REGPARM(1) (*sh2_drc_exit)(u32 pc);
+static void REGPARM(2) (*sh2_drc_stack_exit)(u32 pc, struct block_desc *block);
 static void            (*sh2_drc_test_irq)(void);
 
 static u32  REGPARM(1) (*sh2_drc_read8)(u32 a);
@@ -564,7 +585,6 @@ static void REGPARM(2) (*sh2_drc_write32)(u32 a, u32 d);
 #define MF_POSTINCR 0x10        // post increment (for read_rr)
 #define MF_PREDECR  MF_POSTINCR // pre decrement (for write_rr)
 #define MF_POLLING  0x20	// include polling check in read
-#define MF_RAMHINT  0x40	// NJEMU: address is almost surely work RAM (stack)
 
 // address space stuff
 static int dr_ctx_get_mem_ptr(SH2 *sh2, u32 a, u32 *mask)
@@ -596,6 +616,20 @@ static int dr_get_tcache_id(u32 pc, int is_slave)
   if ((pc & 0xe0000000) == 0xc0000000)
     tcid = 1 + is_slave; // data array
   return tcid;
+}
+
+static u32 dr_pc_start, dr_pc_end;     // NJEMU: see FETCH_OP
+
+// NJEMU: read a literal to put it into the code. Literals are data: in the
+// data array, and in ROM if sh2_host_split_code_data is set, a data read does
+// not return what is fetched from there. One of an insn in a delay slot can be
+// in front of the memory the block is in.
+static u32 dr_read_literal(u16 *dr_pc_base, u32 a, int size, SH2 *sh2)
+{
+  if (sh2_host_split_code_data || dr_get_tcache_id(a, 0) != 0 ||
+      a < dr_pc_start || a + size * 2 > dr_pc_end)
+    return size == 2 ? p32x_sh2_read32(a, sh2) : (s16)p32x_sh2_read16(a, sh2);
+  return size == 2 ? FETCH32(a) : (s16)FETCH_OP(a);
 }
 
 static struct block_entry *dr_get_entry(u32 pc, int is_slave, int *tcache_id)
@@ -696,6 +730,7 @@ static void add_to_block_list(struct block_list **blist, struct block_desc *bloc
     added = block_list_pool + block_list_pool_count;
     block_list_pool_count ++;
   }
+  block_list_left--;
 
   added->block = block;
   added->l_next = block->list;
@@ -724,6 +759,7 @@ static void rm_from_block_lists(struct block_desc *block)
 
     entry->next = blist_free;
     blist_free = entry;
+    block_list_left++;
 
     entry = entry->l_next;
   }
@@ -737,6 +773,7 @@ static void discard_block_list(struct block_list **blist)
     next = current->next;
     current->next = blist_free;
     blist_free = current;
+    block_list_left++;
     current = next;
   }
   *blist = NULL;
@@ -952,10 +989,32 @@ static struct block_link *dr_prepare_ext_branch(struct block_entry *owner, u32 p
 // SMC lookup (eliminating D-cache thrashing on PSP's 16 KB D-cache).
 static int drc_ram_blocks;
 
+#if SH2_HOST_RAM_FASTPATH
+// NJEMU: no set tried runs code in work RAM, so writes don't look for it in
+// drcblk_ram until the first block is translated: see dr_ram_code_found().
+static int drc_ram_code;                 // it is there, they do now
+#if defined(__mips__) && _MIPS_SZPTR != 64
+// on MIPS32 the code has the host addresses of work and Sprite RAM in it (two
+// instructions, no load)
+#define DRC_RAM_CONST 1
+static const void *drc_sdram, *drc_dram; // what the helpers were made for
+static u8 *drc_write_checked[3];         // sh2_drc_write* looking at drcblk_ram
+#endif
+#endif
+
+// NJEMU: a mark counts the blocks with that word in them (one for each place
+// where a long piece of code was entered). Writes only look at the low 7 bits,
+// so 0x7f means too many to count, and stays.
+static inline void dr_count_mark(u8 *count, int mark)
+{
+  if (*count < 0x7f)
+    *count += mark;
+}
+
 static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u32 nolit)
 {
   u8 *drc_ram_blk = NULL, *lit_ram_blk = NULL;
-  u32 addr, end, mask = 0, shift = 0, idx;
+  u32 addr, end, end_insns, end_lit, mask = 0, shift = 0, idx;
 
   // mark memory blocks as containing compiled code
   if (SH2_HOST_IS_RAM(block->addr) || SH2_HOST_IS_DA(block->addr))
@@ -981,23 +1040,32 @@ static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u3
     }
     mask = RAM_SIZE(tcache_id) - 1;
 
+    // NJEMU: without the delay slot if that is behind the end of the memory
+    end_insns = block->addr + block->size;
+    end_lit = block->addr_lit + block->size_lit;
+    if (end_insns > (block->addr | mask) + 1)
+      end_insns = (block->addr | mask) + 1;
+    if (block->size_lit == 0)
+      end_lit = end_insns;
+
     // mark recompiled insns
     addr = block->addr & ~((1 << shift) - 1);
-    end = block->addr + block->size;
+    end = end_insns;
     for (idx = (addr & mask) >> shift; addr < end; addr += (1 << shift))
-      drc_ram_blk[idx++] += mark;
+      dr_count_mark(&drc_ram_blk[idx++], mark);
 
     // mark literal pool
     if (addr < (block->addr_lit & ~((1 << shift) - 1)))
       addr = block->addr_lit & ~((1 << shift) - 1);
-    end = block->addr_lit + block->size_lit;
+    end = end_lit;
     for (idx = (addr & mask) >> shift; addr < end; addr += (1 << shift))
-      drc_ram_blk[idx++] += mark;
+      dr_count_mark(&drc_ram_blk[idx++], mark);
 
     // mark for literals disabled
     if (nolit) {
+      // NJEMU: nolit has only the decoded address bits, addr_lit has them all
       addr = nolit & ~((1 << shift) - 1);
-      end = block->addr_lit + block->size_lit;
+      end = (block->addr_lit & SH2_HOST_ADDR_MASK) + block->size_lit;
       for (idx = (addr & mask) >> shift; addr < end; addr += (1 << shift))
         lit_ram_blk[idx++] = 1;
     }
@@ -1007,13 +1075,13 @@ static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u3
     else {
       // add to invalidation lookup lists
       addr = block->addr & ~(INVAL_PAGE_SIZE - 1);
-      end = block->addr + block->size;
+      end = end_insns;
       for (idx = (addr & mask) / INVAL_PAGE_SIZE; addr < end; addr += INVAL_PAGE_SIZE)
         add_to_block_list(&inval_lookup[tcache_id][idx++], block);
 
       if (addr < (block->addr_lit & ~(INVAL_PAGE_SIZE - 1)))
         addr = block->addr_lit & ~(INVAL_PAGE_SIZE - 1);
-      end = block->addr_lit + block->size_lit;
+      end = end_lit;
       for (idx = (addr & mask) / INVAL_PAGE_SIZE; addr < end; addr += INVAL_PAGE_SIZE)
         add_to_block_list(&inval_lookup[tcache_id][idx++], block);
     }
@@ -1072,7 +1140,8 @@ static void dr_rm_block_entry(struct block_desc *bd, int tcache_id, u32 nolit, i
 #if LINK_BRANCHES
       while ((bl = bd->entryp[i].links) != NULL) {
         dr_block_unlink(bl, 1);
-        add_to_hashlist_unresolved(bl, tcache_id);
+        // NJEMU: the list is that of the branch, which may be in the data array
+        add_to_hashlist_unresolved(bl, bl->tcache_id);
       }
 #endif
     }
@@ -1084,10 +1153,12 @@ static void dr_rm_block_entry(struct block_desc *bd, int tcache_id, u32 nolit, i
 
   if (free) {
 #if LINK_BRANCHES
-    // revoke outgoing links
+    // revoke outgoing links. NJEMU: in the code, too, if a literal was
+    // overwritten: the block that did it may be this one, still running, and
+    // may change where it jumps to next
     for (bl = bd->entryp[0].o_links; bl != NULL; bl = bl->o_next) {
       if (bl->target)
-        dr_block_unlink(bl, 0);
+        dr_block_unlink(bl, nolit != 0);
       else
         rm_from_hashlist_unresolved(bl, tcache_id);
       bl->jump = NULL;
@@ -1104,7 +1175,12 @@ static void dr_rm_block_entry(struct block_desc *bd, int tcache_id, u32 nolit, i
   emith_update_cache();
 }
 
-static struct block_desc *dr_find_inactive_block(int tcache_id, u16 crc,
+static inline int dr_same_crc(const struct block_desc *block, u64 crc)
+{
+  return block->crc[0] == (u32)crc && block->crc[1] == (u32)(crc >> 32);
+}
+
+static struct block_desc *dr_find_inactive_block(int tcache_id, u64 crc,
   u32 addr, int size, u32 addr_lit, int size_lit)
 {
   struct block_list **head = &inactive_blocks[tcache_id];
@@ -1112,7 +1188,7 @@ static struct block_desc *dr_find_inactive_block(int tcache_id, u16 crc,
 
   for (current = *head; current != NULL; current = current->next) {
     struct block_desc *block = current->block;
-    if (block->crc == crc && block->addr == addr && block->size == size &&
+    if (dr_same_crc(block, crc) && block->addr == addr && block->size == size &&
         block->addr_lit == addr_lit && block->size_lit == size_lit)
     {
       rm_from_block_lists(block);
@@ -1123,7 +1199,7 @@ static struct block_desc *dr_find_inactive_block(int tcache_id, u16 crc,
 }
 
 static struct block_desc *dr_add_block(int entries, u32 addr, int size,
-  u32 addr_lit, int size_lit, u16 crc, int is_slave, int *blk_id)
+  u32 addr_lit, int size_lit, u64 crc, int is_slave, int *blk_id)
 {
   struct block_entry *be;
   struct block_desc *bd;
@@ -1149,7 +1225,8 @@ static struct block_desc *dr_add_block(int entries, u32 addr, int size,
   bd->addr_lit = addr_lit;
   bd->size_lit = size_lit;
   bd->tcache_ptr = tcache_ptr;
-  bd->crc = crc;
+  bd->crc[0] = (u32)crc;
+  bd->crc[1] = (u32)(crc >> 32);
   bd->active = 0;
   bd->list = NULL;
   bd->entry_count = 0;
@@ -1219,6 +1296,54 @@ static void dr_activate_block(struct block_desc *bd, int tcache_id, int is_slave
   bd->active = 1;
 }
 
+// NJEMU: give the block bd the code of another one made from the same insns, so
+// with the same entries. The ways into it and out of it stay the same. The old
+// code does as well, returns from subroutines may still lead there.
+static void dr_replace_block(struct block_desc *bd, struct block_desc *by, int tcache_id)
+{
+  struct block_link *bl, *next, *was, *links;
+  int i, j;
+
+  for (i = 0; i < bd->entry_count; i++) {
+    struct block_entry *be = &bd->entryp[i];
+
+#if BRANCH_CACHE
+    for (j = 0; j < 2; j++) {
+      int c = (be->pc / 8) & (ARRAY_SIZE(sh2s->branch_cache)-1);
+      if (sh2s[j].branch_cache[c].code == be->tcache_ptr)
+        sh2s[j].branch_cache[c].code = by->entryp[i].tcache_ptr;
+    }
+#endif
+    be->tcache_ptr = by->entryp[i].tcache_ptr;
+#if LINK_BRANCHES
+    for (links = NULL; (bl = be->links) != NULL; links = bl) {
+      dr_block_unlink(bl, 1);
+      bl->next = links;
+    }
+    for (; links != NULL; links = next) {
+      next = links->next;
+      dr_block_link(be, links, 1);
+    }
+#endif
+  }
+
+#if LINK_BRANCHES
+  links = bd->entryp[0].o_links;
+  for (bl = by->entryp[0].o_links; bl != NULL; bl = next) {
+    next = bl->o_next;
+    for (was = links; was != NULL && was->target_pc != bl->target_pc; )
+      was = was->o_next;
+    if (was != NULL && was->target != NULL) {
+      rm_from_hashlist_unresolved(bl, tcache_id);
+      dr_block_link(was->target, bl, 1);
+    }
+    bl->o_next = bd->entryp[0].o_links;
+    bd->entryp[0].o_links = bl;
+  }
+#endif
+  by->addr = by->entry_count = 0;
+}
+
 static void REGPARM(3) *dr_lookup_block(u32 pc, SH2 *sh2, int *tcache_id)
 {
   struct block_entry *be = NULL;
@@ -1265,15 +1390,52 @@ static inline void dr_reserve_cache(int tcache_id, struct ring_buffer *rb, int c
       dr_free_oldest_block(tcache_id);
     if (rb->first == 0 && rb->used)
       dr_free_oldest_block(tcache_id);
-    ring_wrap(rb);
+    // NJEMU: an empty one starts at 0. ring_wrap() would count it as full, and
+    // then a block was freed that didn't exist
+    if (rb->used)
+      ring_wrap(rb);
   }
   while (rb->first >= rb->next && rb->next + count > rb->first && rb->used)
     dr_free_oldest_block(tcache_id);
 }
 
+// forget the branch targets in removed blocks
+static void dr_clear_branch_cache(int tcache_id)
+{
+#if BRANCH_CACHE
+  if (tcache_id)
+    memset32(sh2s[tcache_id-1].branch_cache, -1, sizeof(sh2s[0].branch_cache)/4);
+  else {
+    memset32(sh2s[0].branch_cache, -1, sizeof(sh2s[0].branch_cache)/4);
+    memset32(sh2s[1].branch_cache, -1, sizeof(sh2s[1].branch_cache)/4);
+  }
+#endif
+#if CALL_STACK
+  if (tcache_id) {
+    memset32(sh2s[tcache_id-1].rts_cache, -1, sizeof(sh2s[0].rts_cache)/4);
+    sh2s[tcache_id-1].rts_cache_idx = 0;
+  } else {
+    memset32(sh2s[0].rts_cache, -1, sizeof(sh2s[0].rts_cache)/4);
+    memset32(sh2s[1].rts_cache, -1, sizeof(sh2s[1].rts_cache)/4);
+    sh2s[0].rts_cache_idx = sh2s[1].rts_cache_idx = 0;
+  }
+#endif
+}
+
+// NJEMU: have enough list elements for any block. Most of them are in lists of
+// code in work RAM, at most 64 blocks in the data array have some, too.
+static void dr_reserve_lists(void)
+{
+  if (block_list_left >= BLOCK_LIST_RESERVE)
+    return;
+  while (block_list_left < BLOCK_LIST_RESERVE && block_ring[0].used)
+    dr_free_oldest_block(0);
+  dr_clear_branch_cache(0);
+}
+
 static u8 *dr_prepare_cache(int tcache_id, int insn_count, int entry_count)
 {
-  int bf = block_ring[tcache_id].first;
+  int used = block_ring[tcache_id].used;
 
   // reserve one block desc
   if (block_ring[tcache_id].used >= block_ring[tcache_id].size)
@@ -1281,28 +1443,16 @@ static u8 *dr_prepare_cache(int tcache_id, int insn_count, int entry_count)
   // reserve block entries
   dr_reserve_cache(tcache_id, &entry_ring[tcache_id], entry_count);
   // reserve cache space
-  dr_reserve_cache(tcache_id, &tcache_ring[tcache_id], insn_count*128);
+  // NJEMU: a row of MAC.L needs up to 140 bytes an insn on MIPS and 174 on
+  // x86-64, one of LDC.L to SR and MAC.L in turn 130 on ARM64. With 128 they
+  // ran into blocks still in use
+  dr_reserve_cache(tcache_id, &tcache_ring[tcache_id], insn_count*192);
 
-  if (bf != block_ring[tcache_id].first) {
-    // deleted some block(s), clear branch cache and return stack
-#if BRANCH_CACHE
-    if (tcache_id)
-      memset32(sh2s[tcache_id-1].branch_cache, -1, sizeof(sh2s[0].branch_cache)/4);
-    else {
-      memset32(sh2s[0].branch_cache, -1, sizeof(sh2s[0].branch_cache)/4);
-      memset32(sh2s[1].branch_cache, -1, sizeof(sh2s[1].branch_cache)/4);
-    }
-#endif
-#if CALL_STACK
-    if (tcache_id) {
-      memset32(sh2s[tcache_id-1].rts_cache, -1, sizeof(sh2s[0].rts_cache)/4);
-      sh2s[tcache_id-1].rts_cache_idx = 0;
-    } else {
-      memset32(sh2s[0].rts_cache, -1, sizeof(sh2s[0].rts_cache)/4);
-      memset32(sh2s[1].rts_cache, -1, sizeof(sh2s[1].rts_cache)/4);
-      sh2s[0].rts_cache_idx = sh2s[1].rts_cache_idx = 0;
-    }
-#endif
+  if (used != block_ring[tcache_id].used || !used) {
+    // deleted some block(s), clear branch cache and return stack. NJEMU: don't
+    // compare first for this, it is 0 again if all were deleted. Without any,
+    // code that ran while all were flushed may have made a call since
+    dr_clear_branch_cache(tcache_id);
   }
 
   return ring_next(&tcache_ring[tcache_id]);
@@ -1437,6 +1587,8 @@ static int rcache_is_u16(int hr)
     if (gp->vreg != -1 || gp->sreg >= 0 || gp->flags) \
       printf("  %d: v=%d f=%x s=%d c=%d\n", i, gp->vreg, gp->flags, gp->sreg, gp->cnst); \
   } \
+  printf(" dirty=%lx const=%lx cdirty=%lx\n", (ulong)rcache_regs_dirty, \
+    (ulong)rcache_regs_const, (ulong)rcache_regs_cdirty); \
   printf(" gconsts:\n"); \
   for (i = 0; i < ARRAY_SIZE(gconsts); i++) { \
     if (gconsts[i].gregs) \
@@ -1464,9 +1616,9 @@ static int rcache_is_u16(int hr)
       { d = 1; printf("cache check r=%d v=%d not connected?\n", i, gp->vreg); }\
     if (gp->vreg != -1 && cache_regs[gp->vreg].type != HR_CACHED) \
       { d = 1; printf("cache check r=%d v=%d wrong type?\n", i, gp->vreg); }\
-    if ((gp->flags & GRF_CONST) && !(gconsts[gp->cnst].gregs & (1 << i))) \
+    if ((rcache_regs_const & (1 << i)) && !(gconsts[gp->cnst].gregs & (1 << i))) \
       { d = 1; printf("cache check r=%d c=%d not connected?\n", i, gp->cnst); }\
-    if ((gp->flags & GRF_CDIRTY) && (gp->vreg != -1 || !(gp->flags & GRF_CONST)))\
+    if ((rcache_regs_cdirty & (1 << i)) && (gp->vreg != -1 || !(rcache_regs_const & (1 << i))))\
       { d = 1; printf("cache check r=%d CDIRTY?\n", i); } \
     if (gp->flags & (GRF_STATIC|GRF_PINNED)) { \
       if (gp->sreg == -1 || !(cache_regs[gp->sreg].flags & HRF_PINNED))\
@@ -1476,7 +1628,7 @@ static int rcache_is_u16(int hr)
   } \
   for (i = 0; i < ARRAY_SIZE(gconsts); i++) { \
     FOR_ALL_BITS_SET_DO(gconsts[i].gregs, x, \
-      if (guest_regs[x].cnst != i || !(guest_regs[x].flags & GRF_CONST)) \
+      if (guest_regs[x].cnst != i || !(rcache_regs_const & (1 << x))) \
         { d = 1; printf("cache check c=%d v=%d not connected?\n",i,x); } \
     ) \
   } \
@@ -1495,27 +1647,24 @@ static int rcache_is_u16(int hr)
 
 static inline int gconst_alloc(sh2_reg_e r)
 {
-  int i, n = -1;
+  int n;
 
-  for (i = 0; i < ARRAY_SIZE(gconsts); i++) {
-    gconsts[i].gregs &= ~(1 << r);
-    if (gconsts[i].gregs == 0 && n < 0)
-      n = i;
-  }
-  if (n >= 0)
-    gconsts[n].gregs = (1 << r);
-  else {
-    printf("all gconst buffers in use, aborting\n");
-    exit(1); // cannot happen - more constants than guest regs?
-  }
-  return n;
+  if (rcache_regs_const & (1 << r))
+    gconsts[guest_regs[r].cnst].gregs &= ~(1 << r);
+  for (n = 0; n < ARRAY_SIZE(gconsts); n++)
+    if (gconsts[n].gregs == 0) {
+      gconsts[n].gregs = (1 << r);
+      return n;
+    }
+  printf("all gconst buffers in use, aborting\n");
+  exit(1); // cannot happen - more constants than guest regs?
 }
 
 static void gconst_set(sh2_reg_e r, u32 val)
 {
   int i = gconst_alloc(r);
 
-  guest_regs[r].flags |= GRF_CONST;
+  rcache_regs_const |= 1 << r;
   guest_regs[r].cnst = i;
   gconsts[i].val = val;
 }
@@ -1523,7 +1672,7 @@ static void gconst_set(sh2_reg_e r, u32 val)
 static void gconst_new(sh2_reg_e r, u32 val)
 {
   gconst_set(r, val);
-  guest_regs[r].flags |= GRF_CDIRTY;
+  rcache_regs_cdirty |= 1 << r;
 
   // throw away old r that we might have cached
   if (guest_regs[r].vreg >= 0)
@@ -1532,7 +1681,7 @@ static void gconst_new(sh2_reg_e r, u32 val)
 
 static int gconst_get(sh2_reg_e r, u32 *val)
 {
-  if (guest_regs[r].flags & GRF_CONST) {
+  if (rcache_regs_const & (1 << r)) {
     *val = gconsts[guest_regs[r].cnst].val;
     return 1;
   }
@@ -1542,9 +1691,7 @@ static int gconst_get(sh2_reg_e r, u32 *val)
 
 static int gconst_check(sh2_reg_e r)
 {
-  if (guest_regs[r].flags & (GRF_CONST|GRF_CDIRTY))
-    return 1;
-  return 0;
+  return (rcache_regs_const >> r) & 1;
 }
 
 // update hr if dirty, else do nothing
@@ -1553,7 +1700,7 @@ static int gconst_try_read(int vreg, sh2_reg_e r)
   int i, x;
   u32 v;
 
-  if (guest_regs[r].flags & GRF_CDIRTY) {
+  if (rcache_regs_cdirty & (1 << r)) {
     x = guest_regs[r].cnst;
     v = gconsts[x].val;
     emith_move_r_imm(cache_regs[vreg].hreg, v);
@@ -1564,9 +1711,9 @@ static int gconst_try_read(int vreg, sh2_reg_e r)
           rcache_remove_vreg_alias(guest_regs[i].vreg, i);
         if (guest_regs[i].vreg < 0)
           rcache_add_vreg_alias(vreg, i);
-        guest_regs[i].flags &= ~GRF_CDIRTY;
-        guest_regs[i].flags |= GRF_DIRTY;
       });
+    rcache_regs_cdirty &= ~gconsts[x].gregs;
+    rcache_regs_dirty |= gconsts[x].gregs;
     cache_regs[vreg].type = HR_CACHED;
     cache_regs[vreg].flags |= HRF_DIRTY;
     return 1;
@@ -1574,31 +1721,25 @@ static int gconst_try_read(int vreg, sh2_reg_e r)
   return 0;
 }
 
-static u32 gconst_dirty_mask(void)
-{
-  u32 mask = 0;
-  int i;
-
-  for (i = 0; i < ARRAY_SIZE(guest_regs); i++)
-    if (guest_regs[i].flags & GRF_CDIRTY)
-      mask |= (1 << i);
-  return mask;
-}
-
 static void gconst_kill(sh2_reg_e r)
 {
-  if (guest_regs[r].flags & (GRF_CONST|GRF_CDIRTY))
+  if (rcache_regs_const & (1 << r)) {
     gconsts[guest_regs[r].cnst].gregs &= ~(1 << r);
-  guest_regs[r].flags &= ~(GRF_CONST|GRF_CDIRTY);
+    rcache_regs_const &= ~(1 << r);
+    rcache_regs_cdirty &= ~(1 << r);
+  }
 }
 
 static void gconst_copy(sh2_reg_e rd, sh2_reg_e rs)
 {
+  // NJEMU: MOV Rn,Rn, killing rd would lose the constant
+  if (rd == rs)
+    return;
   gconst_kill(rd);
-  if (guest_regs[rs].flags & GRF_CONST) {
-    guest_regs[rd].flags |= GRF_CONST;
+  if (rcache_regs_const & (1 << rs)) {
+    rcache_regs_const |= 1 << rd;
     if (guest_regs[rd].vreg < 0)
-      guest_regs[rd].flags |= GRF_CDIRTY;
+      rcache_regs_cdirty |= 1 << rd;
     guest_regs[rd].cnst = guest_regs[rs].cnst;
     gconsts[guest_regs[rd].cnst].gregs |= (1 << rd);
   }
@@ -1608,29 +1749,48 @@ static void gconst_clean(void)
 {
   int i;
 
-  for (i = 0; i < ARRAY_SIZE(guest_regs); i++)
-    if (guest_regs[i].flags & GRF_CDIRTY) {
+  FOR_ALL_BITS_SET_DO(rcache_regs_cdirty, i,
+    if (rcache_regs_cdirty & (1 << i)) {
       // using RC_GR_READ here: it will call gconst_try_read,
       // cache the reg and mark it dirty.
       rcache_get_reg_(i, RC_GR_READ, 0, NULL);
-    }
+    })
 }
 
 static void gconst_invalidate(void)
 {
   int i;
 
-  for (i = 0; i < ARRAY_SIZE(guest_regs); i++) {
-    if (guest_regs[i].flags & (GRF_CONST|GRF_CDIRTY))
-      gconsts[guest_regs[i].cnst].gregs &= ~(1 << i);
-    guest_regs[i].flags &= ~(GRF_CONST|GRF_CDIRTY);
-  }
+  FOR_ALL_BITS_SET_DO(rcache_regs_const, i,
+    gconsts[guest_regs[i].cnst].gregs = 0)
+  rcache_regs_const = rcache_regs_cdirty = 0;
 }
 
+
+// NJEMU: stack accesses are done in line, without a call. A label checks R15
+// for all of them up to the next label (or to where R15 changes by an unknown
+// amount): it must be a multiple of 4 and leave them in the lower half of work
+// RAM, where the games have their stacks. The accesses go through a register
+// with R15's host address, which the register cache keeps for the unused
+// SHR_PPC. If the check fails, the block is made again without that, see
+// sh2_stack_refused().
+#define STACK_INLINE  SH2_HOST_RAM_FASTPATH
+#define SHR_SPH       SHR_PPC
+static struct {
+  int end;      // for instructions before this one, 0: none
+  int op;       // the current instruction's access is done in line
+  int pos;      // current R15 less the checked one
+  int change;   // what the current instruction adds to it
+  int hpos;     // the pos SHR_SPH points to
+  int hofs;     // to be added to the offsets of loads and stores
+  struct block_desc *block;   // the block made, or the one to get its code
+} stack;
+static struct block_desc *stack_replace; // give this block new code
 
 static u16 rcache_counter;
 // SH2 register usage bitmasks
 static u32 rcache_vregs_reg;     // regs of type HRT_REG (for pinning)
+static u32 rcache_vregs_locked;  // regs which might be locked
 static u32 rcache_regs_static;   // statically allocated regs
 static u32 rcache_regs_pinned;   // pinned regs
 static u32 rcache_regs_now;      // regs used in current insn
@@ -1643,6 +1803,7 @@ static void rcache_lock_vreg(int x)
 {
   if (x >= 0) {
     cache_regs[x].locked ++;
+    rcache_vregs_locked |= 1 << x;
 #if DRC_DEBUG & 64
     if (cache_regs[x].type == HR_FREE) {
       printf("locking free vreg %x, aborting\n", x);
@@ -1682,13 +1843,11 @@ static void rcache_unmap_vreg(int x)
   int i;
 
   FOR_ALL_BITS_SET_DO(cache_regs[x].gregs, i,
-      if (guest_regs[i].flags & GRF_DIRTY) {
-        // if a dirty reg is unmapped save its value to context
-        if ((~rcache_regs_discard | rcache_regs_now) & (1 << i))
-          emith_ctx_write(cache_regs[x].hreg, i * 4);
-        guest_regs[i].flags &= ~GRF_DIRTY;
-      }
+      // if a dirty reg is unmapped save its value to context
+      if (rcache_regs_dirty & (~rcache_regs_discard | rcache_regs_now) & (1 << i))
+        emith_ctx_write(cache_regs[x].hreg, i * 4);
       guest_regs[i].vreg = -1);
+  rcache_regs_dirty &= ~cache_regs[x].gregs;
   rcache_free_vreg(x);
 }
 
@@ -1702,10 +1861,11 @@ static void rcache_move_vreg(int d, int x)
   cache_regs[d].flags |= cache_regs[x].flags & ~HRF_PINNED;
   cache_regs[d].locked = 0;
   cache_regs[d].stamp = cache_regs[x].stamp;
-  emith_move_r_r(cache_regs[d].hreg, cache_regs[x].hreg);
-  for (i = 0; i < ARRAY_SIZE(guest_regs); i++)
-    if (guest_regs[i].vreg == x)
-      guest_regs[i].vreg = d;
+  if (cache_regs[x].gregs & (1 << SHR_SPH))
+    emith_move_r_r_ptr(cache_regs[d].hreg, cache_regs[x].hreg);
+  else
+    emith_move_r_r(cache_regs[d].hreg, cache_regs[x].hreg);
+  FOR_ALL_BITS_SET_DO(cache_regs[d].gregs, i, guest_regs[i].vreg = d)
   rcache_free_vreg(x);
 }
 
@@ -1718,7 +1878,7 @@ static void rcache_clean_vreg(int x)
     cache_regs[x].flags &= ~HRF_DIRTY;
     rcache_lock_vreg(x);
     FOR_ALL_BITS_SET_DO(cache_regs[x].gregs, r,
-        if (guest_regs[r].flags & GRF_DIRTY) {
+        if (rcache_regs_dirty & (1 << r)) {
           if (guest_regs[r].flags & (GRF_STATIC|GRF_PINNED)) {
             if (guest_regs[r].vreg != guest_regs[r].sreg &&
                 !cache_regs[guest_regs[r].sreg].locked &&
@@ -1739,7 +1899,7 @@ static void rcache_clean_vreg(int x)
           } else {
             if ((~rcache_regs_discard | rcache_regs_now) & (1 << r))
               emith_ctx_write(cache_regs[x].hreg, r * 4);
-            guest_regs[r].flags &= ~GRF_DIRTY;
+            rcache_regs_dirty &= ~(1 << r);
           }
           rcache_regs_clean &= ~(1 << r);
         })
@@ -1894,7 +2054,7 @@ static int rcache_map_reg(sh2_reg_e r, int hr)
   cache_regs[i].stamp = ++rcache_counter;
   cache_regs[i].flags |= HRF_DIRTY;
   rcache_lock_vreg(i);
-  guest_regs[r].flags |= GRF_DIRTY;
+  rcache_regs_dirty |= 1 << r;
   guest_regs[r].vreg = i;
 #if DRC_DEBUG & 64
   RCACHE_CHECK("after map");
@@ -1974,7 +2134,7 @@ static void rcache_alias_vreg(sh2_reg_e rd, sh2_reg_e rs)
     if (guest_regs[rd].vreg >= 0) {
       x = guest_regs[rd].vreg;
       cache_regs[x].flags |= HRF_DIRTY;
-      guest_regs[rd].flags |= GRF_DIRTY;
+      rcache_regs_dirty |= 1 << rd;
     }
   }
 
@@ -2000,6 +2160,30 @@ static int rcache_get_reg_(sh2_reg_e r, rc_gr_mode mode, int do_locking, int *hr
                ~rcache_regs_discard;
 
   dst = src = guest_regs[r].vreg;
+
+  // NJEMU: the most frequent cases: r stays where it is, and has no aliases
+  // if it will be modified
+  if (src >= 0 && (mode == RC_GR_READ || (cache_regs[src].gregs == (1 << r) &&
+      (src == guest_regs[r].sreg || !(guest_regs[r].flags & (GRF_STATIC|GRF_PINNED)))))) {
+    tr = &cache_regs[src];
+    tr->stamp = rcache_counter;
+    if (hr) {
+      *hr = tr->hreg;
+      rcache_lock_vreg(src);
+    }
+    if (do_locking)
+      rcache_lock_vreg(src);
+    if (mode != RC_GR_READ) {
+      tr->flags |= HRF_DIRTY;
+      rcache_regs_dirty |= 1 << r;
+      gconst_kill(r);
+      rcache_set_x16(tr->hreg, 0, 0);
+    }
+#if DRC_DEBUG & 64
+    RCACHE_CHECK("after getreg");
+#endif
+    return tr->hreg;
+  }
 
   rcache_lock_vreg(src); // lock to avoid evicting src
   // good opportunity to relocate a remapped STATIC?
@@ -2091,7 +2275,7 @@ static int rcache_get_reg_(sh2_reg_e r, rc_gr_mode mode, int do_locking, int *hr
     rcache_lock_vreg(dst);
   if (mode != RC_GR_READ) {
     tr->flags |= HRF_DIRTY;
-    guest_regs[r].flags |= GRF_DIRTY;
+    rcache_regs_dirty |= 1 << r;
     gconst_kill(r);
     rcache_set_x16(tr->hreg, 0, 0);
   } else if (src >= 0 && cache_regs[src].hreg != tr->hreg)
@@ -2163,6 +2347,9 @@ static int rcache_get_vreg_hr(int hr)
     printf("host reg %d already used, aborting\n", hr);
     exit(1);
   }
+  // NJEMU: what is known about the value goes with it. A temp keeps that when
+  // it is freed, and MULS.W took the next value for a 16 bit one
+  cache_regs[i].flags &= HRF_PINNED;
 
   return i;
 }
@@ -2183,6 +2370,20 @@ static int rcache_get_tmp_arg(int arg)
   rcache_lock_vreg(x);
 
   return cache_regs[x].hreg;
+}
+
+// ... to make it from hr, which is freed next. NJEMU: hr may be that arg already,
+// if no call was needed to read it and most other temps are in use
+static int rcache_get_tmp_arg_from(int arg, int hr)
+{
+  int dstr;
+
+  host_arg2reg(dstr, arg);
+  if (dstr != hr)
+    return rcache_get_tmp_arg(arg);
+
+  rcache_lock_vreg(reg_map_host[hr]);
+  return hr;
 }
 
 // ... as return value after a call
@@ -2214,7 +2415,7 @@ static int rcache_get_reg_arg(int arg, sh2_reg_e r, int *hr)
     // r is needed later on anyway
     srcr = rcache_get_reg_(r, RC_GR_READ, 0, NULL);
     keep = 1;
-  } else if ((guest_regs[r].flags & GRF_CDIRTY) && gconst_get(r, &val)) {
+  } else if ((rcache_regs_cdirty & (1 << r)) && gconst_get(r, &val)) {
     // r has an uncomitted const - load into arg, but keep constant uncomitted
     srcr = dstr;
     emith_move_r_imm(srcr, val);
@@ -2325,8 +2526,8 @@ static void rcache_unlock(int x)
 static void rcache_unlock_all(void)
 {
   int i;
-  for (i = 0; i < ARRAY_SIZE(cache_regs); i++)
-    cache_regs[i].locked = 0;
+  FOR_ALL_BITS_SET_DO(rcache_vregs_locked, i, cache_regs[i].locked = 0)
+  rcache_vregs_locked = 0;
 }
 
 static void rcache_unpin_all(void)
@@ -2406,15 +2607,7 @@ static inline u32 rcache_used_hregs_mask(void)
 
 static inline u32 rcache_dirty_mask(void)
 {
-  u32 mask = 0;
-  int i;
-
-  for (i = 0; i < ARRAY_SIZE(guest_regs); i++)
-    if (guest_regs[i].flags & GRF_DIRTY)
-      mask |= 1 << i;
-  mask |= gconst_dirty_mask();
-
-  return mask;
+  return rcache_regs_dirty | rcache_regs_cdirty;
 }
 
 static inline u32 rcache_cached_mask(void)
@@ -2434,12 +2627,21 @@ static void rcache_clean_tmp(void)
   int i;
 
   rcache_regs_clean = (1 << ARRAY_SIZE(guest_regs)) - 1;
-  for (i = 0; i < ARRAY_SIZE(cache_regs); i++)
-    if (cache_regs[i].type == HR_CACHED && (cache_regs[i].htype & HRT_TEMP)) {
+  for (i = 0; i < CACHE_TEMPS; i++)
+    if (cache_regs[i].type == HR_CACHED) {
       rcache_unlock(i);
       rcache_remap_vreg(i);
     }
   rcache_regs_clean = 0;
+}
+
+// NJEMU: static reg r is dirty, and alone in its sreg: cleaning doesn't change it
+static inline int rcache_static_in_place(int r)
+{
+  int x = guest_regs[r].sreg;
+
+  return guest_regs[r].vreg == x && cache_regs[x].gregs == (1 << r) &&
+        (cache_regs[x].flags & HRF_DIRTY) && (rcache_regs_dirty & (1 << r));
 }
 
 static void rcache_clean_masked(u32 mask)
@@ -2452,35 +2654,61 @@ static void rcache_clean_masked(u32 mask)
 
   // clean constants where all aliases are covered by the mask, exempt statics
   // to avoid flushing them to context if sreg isn't available
-  m = mask & ~(rcache_regs_static | rcache_regs_pinned);
-  for (i = 0; i < ARRAY_SIZE(gconsts); i++)
-    if ((gconsts[i].gregs & m) && !(gconsts[i].gregs & ~mask)) {
-      FOR_ALL_BITS_SET_DO(gconsts[i].gregs, r,
-          if (guest_regs[r].flags & GRF_CDIRTY) {
-            hr = rcache_get_reg_(r, RC_GR_READ, 0, NULL);
-            rcache_clean_vreg(reg_map_host[hr]);
-            break;
-          });
-    }
+  if (rcache_regs_cdirty) {
+    m = 0;
+    FOR_ALL_BITS_SET_DO(rcache_regs_cdirty, r, m |= 1 << guest_regs[r].cnst)
+    FOR_ALL_BITS_SET_DO(m, i,
+      if ((gconsts[i].gregs & mask & ~(rcache_regs_static | rcache_regs_pinned)) &&
+          !(gconsts[i].gregs & ~mask)) {
+        FOR_ALL_BITS_SET_DO(gconsts[i].gregs, r,
+            if (rcache_regs_cdirty & (1 << r)) {
+              hr = rcache_get_reg_(r, RC_GR_READ, 0, NULL);
+              rcache_clean_vreg(reg_map_host[hr]);
+              break;
+            });
+      })
+  }
+
   // clean vregs where all aliases are covered by the mask
-  for (i = 0; i < ARRAY_SIZE(cache_regs); i++)
-    if (cache_regs[i].type == HR_CACHED &&
-        (cache_regs[i].gregs & mask) && !(cache_regs[i].gregs & ~mask))
+  // NJEMU: mostly these are only statics, for which nothing has to be done
+  m = 0;
+  FOR_ALL_BITS_SET_DO(mask & rcache_regs_static, r,
+    if (rcache_static_in_place(r))
+      m |= 1 << r)
+  rcache_regs_clean &= ~m;
+  mask &= ~m;
+  // next vreg with a reg in the mask; cleaning can move others to later vregs
+  for (i = -1; ; ) {
+    m = 0;
+    FOR_ALL_BITS_SET_DO(mask, r,
+      if (guest_regs[r].vreg > i)
+        m |= 1 << guest_regs[r].vreg)
+    if (m == 0)
+      break;
+    i = __builtin_ctz(m);
+    if (!(cache_regs[i].gregs & ~mask))
       rcache_clean_vreg(i);
+  }
 }
 
 static void rcache_clean(void)
 {
   int i;
+  u32 m;
   gconst_clean();
 
   rcache_regs_clean = (1 << ARRAY_SIZE(guest_regs)) - 1;
+  m = 0; // NJEMU: vregs of statics to be left alone
+  FOR_ALL_BITS_SET_DO(rcache_regs_static, i,
+    if (rcache_static_in_place(i))
+      m |= 1 << guest_regs[i].sreg)
   for (i = ARRAY_SIZE(cache_regs)-1; i >= 0; i--)
-    if (cache_regs[i].type == HR_CACHED)
+    if ((cache_regs[i].flags & HRF_DIRTY) && cache_regs[i].type == HR_CACHED &&
+        !(m & (1 << i)))
       rcache_clean_vreg(i);
 
   // relocate statics to their sregs (necessary before conditional jumps)
-  for (i = 0; i < ARRAY_SIZE(guest_regs); i++) {
+  FOR_ALL_BITS_SET_DO(rcache_regs_static | rcache_regs_pinned, i,
     if ((guest_regs[i].flags & (GRF_STATIC|GRF_PINNED)) &&
           guest_regs[i].vreg != guest_regs[i].sreg) {
       rcache_lock_vreg(guest_regs[i].vreg);
@@ -2498,49 +2726,40 @@ static void rcache_clean(void)
       cache_regs[guest_regs[i].sreg].gregs = 1 << i;
       cache_regs[guest_regs[i].sreg].type = HR_CACHED;
       cache_regs[guest_regs[i].sreg].flags |= HRF_DIRTY|HRF_PINNED;
-      guest_regs[i].flags |= GRF_DIRTY;
+      rcache_regs_dirty |= 1 << i;
       guest_regs[i].vreg = guest_regs[i].sreg;
-    }
-  }
+    })
   rcache_regs_clean = 0;
 }
+
+// NJEMU: how rcache_invalidate leaves these: the statics in their sregs
+static cache_reg_t cache_regs_none[CACHE_REGS];
+static guest_reg_t guest_regs_none[SH2_REGS];
 
 static void rcache_invalidate_tmp(void)
 {
   int i;
 
-  for (i = 0; i < ARRAY_SIZE(cache_regs); i++) {
-    if (cache_regs[i].htype & HRT_TEMP) {
+  for (i = 0; i < CACHE_TEMPS; i++) {
+    if (cache_regs[i].type == HR_CACHED) {
       rcache_unlock(i);
-      if (cache_regs[i].type == HR_CACHED)
-        rcache_evict_vreg(i);
-      else
-        rcache_free_vreg(i);
-    }
+      rcache_evict_vreg(i);
+    } else
+      cache_regs[i] = cache_regs_none[i];
   }
 }
 
 static void rcache_invalidate(void)
 {
-  int i;
   gconst_invalidate();
-  rcache_unlock_all();
+  if (rcache_regs_pinned)
+    rcache_unpin_all();
+  stack.end = 0;
 
-  for (i = 0; i < ARRAY_SIZE(cache_regs); i++)
-    rcache_free_vreg(i);
-
-  for (i = 0; i < ARRAY_SIZE(guest_regs); i++) {
-    guest_regs[i].flags &= GRF_STATIC;
-    if (!(guest_regs[i].flags & GRF_STATIC))
-      guest_regs[i].vreg = -1;
-    else {
-      cache_regs[guest_regs[i].sreg].gregs = 1 << i;
-      cache_regs[guest_regs[i].sreg].type = HR_CACHED;
-      cache_regs[guest_regs[i].sreg].flags |= HRF_DIRTY|HRF_PINNED;
-      guest_regs[i].flags |= GRF_DIRTY;
-      guest_regs[i].vreg = guest_regs[i].sreg;
-    }
-  }
+  memcpy(cache_regs, cache_regs_none, sizeof(cache_regs));
+  memcpy(guest_regs, guest_regs_none, sizeof(guest_regs));
+  rcache_regs_dirty = rcache_regs_static;
+  rcache_vregs_locked = 0;
 
   rcache_counter = 0;
   rcache_regs_now = rcache_regs_soon = rcache_regs_late = 0;
@@ -2588,19 +2807,25 @@ static void rcache_create(void)
 
   // create static host register mapping for SH2 regs
   for (i = 0; i < ARRAY_SIZE(guest_regs); i++) {
-    guest_regs[i] = (guest_reg_t){.sreg = -1};
+    guest_regs[i] = (guest_reg_t){.sreg = -1, .vreg = -1};
   }
   for (i = 0; i < ARRAY_SIZE(regs_static); i += 2) {
     for (x = ARRAY_SIZE(cache_regs)-1; x >= 0; x--)
       if (cache_regs[x].hreg == regs_static[i+1])	break;
     if (x >= 0) {
-      guest_regs[regs_static[i]] = (guest_reg_t){.flags = GRF_STATIC,.sreg = x};
+      guest_regs[regs_static[i]] = (guest_reg_t){.flags = GRF_STATIC,.sreg = x,.vreg = x};
+      cache_regs[x].gregs = 1 << regs_static[i];
+      cache_regs[x].type = HR_CACHED;
+      cache_regs[x].flags = HRF_DIRTY|HRF_PINNED;
       rcache_regs_static |= (1 << regs_static[i]);
       rcache_vregs_reg &= ~(1 << x);
     }
   }
 
-  printf("DRC registers created, %ld host regs (%d REG, %d STATIC, 1 CTX)\n",
+  memcpy(cache_regs_none, cache_regs, sizeof(cache_regs));
+  memcpy(guest_regs_none, guest_regs, sizeof(guest_regs));
+
+  elprintf(EL_STATUS, "DRC registers created, %ld host regs (%d REG, %d STATIC, 1 CTX)",
     CACHE_REGS+1L, count_bits(rcache_vregs_reg),count_bits(rcache_regs_static));
 }
 
@@ -2652,7 +2877,7 @@ static uptr split_address(uptr la, uptr mask, s32 *offs)
 }
 
 // NB may return either REG or TEMP
-static int emit_get_rbase_and_offs(SH2 *sh2, sh2_reg_e r, int rmode, s32 *offs)
+static int emit_get_rbase_and_offs(SH2 *sh2, sh2_reg_e r, int rmode, int size, s32 *offs)
 {
   uptr omask = emith_rw_offs_max(); // offset mask
   u32 mask = 0;
@@ -2693,7 +2918,8 @@ static int emit_get_rbase_and_offs(SH2 *sh2, sh2_reg_e r, int rmode, s32 *offs)
   // and address translation fits in add_ptr_imm (s32), then use rcached const
   if (la == (s32)la && !(((a & mask) + *offs) & ~mask) && rcache_is_cached(r)) {
 #if CPU_IS_LE // need to fix odd address for correct byte addressing
-    if (a & 1) *offs += (*offs&1) ? 2 : -2;
+    // NJEMU: but not that of a word or longword, if r and *offs are both odd
+    if ((a & 1) && (size & MF_SIZEMASK) == 0) *offs += (*offs&1) ? 2 : -2;
 #endif
     la -= (s32)((a & ~mask) - *offs); // diff between reg and memory
     hr = hr2 = rcache_get_reg(r, rmode, NULL);
@@ -2805,6 +3031,13 @@ static void emit_sync_t_to_sr(void)
   }
 }
 
+// SR = val. NJEMU: without bits 2 and 3, which always read 0
+static void emit_write_sr(int sr, int val)
+{
+  emith_write_sr(sr, val);
+  emith_bic_r_imm(sr, 0x0c);
+}
+
 // rd = @(arg0)
 #if SH2_HOST_RAM_FASTPATH
 // NJEMU: t = 0 if address a is in work RAM ((a & 0xc7f80000) == 0x02000000,
@@ -2834,6 +3067,214 @@ static void emit_ram_offset(int dst, int src)
 {
   emith_clear_msb(dst, src, 13);
 }
+
+#ifdef DRC_RAM_CONST
+// r = what to add to a SH2 address in the 512 KB at a to get its host address
+// in mem, less the returned lower part for the offset of the load or store
+static s32 emit_ram_base(int r, const void *mem, u32 a)
+{
+  u32 base = (uptr)mem - a;
+  s32 lo = (s16)base;
+
+  emith_move_r_imm(r, base - lo);
+  return lo;
+}
+#endif
+#endif
+
+#if STACK_INLINE
+#define STACK_MAX_POS  0x1000   // how far R15 may move from the checked one
+#define STACK_SLOW_MAX 64
+static u32 stack_slow[STACK_SLOW_MAX]; // labels where the check has failed
+static int stack_slow_count;           // > STACK_SLOW_MAX: no checks at all
+
+enum { STACK_READ = 1, STACK_WRITE = 2 };
+
+// what the instruction does to the stack; its offset from R15 (a push: after
+// the decrement)
+static int stack_access(u32 op, int *offs)
+{
+  int n = (op >> 8) & 0x0f, m = (op >> 4) & 0x0f, d = op & 0x0f;
+
+  *offs = 0;
+  switch (op >> 12)
+  {
+  case 0x01: // MOV.L Rm,@(disp,R15)
+    *offs = d * 4;
+    return n == 15 ? STACK_WRITE : 0;
+  case 0x02: // MOV.x Rm,@R15; MOV.L Rm,@-R15
+    if (d == 6)
+      *offs = -4;
+    return n == 15 && (d <= 2 || (d == 6 && m != 15)) ? STACK_WRITE : 0;
+  case 0x04: // STS.L/STC.L x,@-R15; LDS.L/LDC.L @R15+,x
+    if (n != 15 || m > 2)
+      return 0;
+    if (d == 2 || d == 3)
+      *offs = -4;
+    return d == 2 || d == 3 ? STACK_WRITE : d == 6 || d == 7 ? STACK_READ : 0;
+  case 0x05: // MOV.L @(disp,R15),Rn
+    *offs = d * 4;
+    return m == 15 && n != 15 ? STACK_READ : 0;
+  case 0x06: // MOV.x @R15,Rn; MOV.L @R15+,Rn
+    return m == 15 && n != 15 && (d <= 2 || d == 6) ? STACK_READ : 0;
+  case 0x08: // MOV.x R0,@(disp,R15); MOV.x @(disp,R15),R0
+    *offs = d << (n & 1);
+    return m != 15 || (n & ~5) ? 0 : n & 4 ? STACK_READ : STACK_WRITE;
+  }
+  return 0;
+}
+
+// what an instruction writing R15 adds to it, 1 if that isn't known, or not a
+// multiple of 4
+static int stack_change(u32 op)
+{
+  int offs;
+
+  if ((op & 0xff00) == 0x7f00) // ADD #imm,R15
+    return op & 3 ? 1 : (s8)op;
+  if (stack_access(op, &offs)) // pushes and pops
+    return offs < 0 ? -4 : 4;
+  return 1;
+}
+
+// find the accesses to do in line from the label at instruction i on; returns
+// the lowest offset from R15 (rounded down for the check), or 1 if there are none
+static int stack_plan(u16 *dr_pc_base, u32 pc, u8 *op_flags, int i, u32 end_pc)
+{
+  int pos = 0, lo = 0, end = 0, offs, kind;
+  u32 op;
+
+  for (offs = 0; offs < stack_slow_count; offs++)
+    if (offs == STACK_SLOW_MAX || stack_slow[offs] == pc)
+      return 1;
+
+  do {
+    op = FETCH_OP(pc);
+    kind = stack_access(op, &offs);
+    if (kind && !(kind == STACK_WRITE && drc_ram_code)) {
+      if (lo > pos + offs)
+        lo = (pos + offs) & ~3;
+      ops[i].source |= BITMASK1(SHR_SPH); // for the register cache
+      end = i + 1;
+    }
+    if (ops[i].dest & BITMASK1(SHR_SP)) {
+      offs = stack_change(op);
+      pos += offs;
+      if ((offs & 3) || pos > STACK_MAX_POS || pos < -STACK_MAX_POS)
+        break;
+    }
+    i++, pc += 2;
+  } while (pc < end_pc && !(op_flags[i] & OF_BTARGET));
+
+  stack.end = end;
+  stack.pos = stack.change = 0;
+  return end ? lo : 1;
+}
+
+// t = 0 in the lower 16 bits if R15 + lo is a multiple of 4 in the lower half
+// (256 KB) of work RAM: bits 31-18 of the address go to 13-0, bits 1-0 to 15-14
+static int emit_stack_check(int lo)
+{
+  int sp = rcache_get_reg(SHR_SP, RC_GR_READ, NULL);
+  int t = rcache_get_tmp();
+
+  if (lo) {
+    emith_sub_r_r_imm(t, sp, -lo);
+    sp = t;
+  }
+  emith_ror(t, sp, 18);
+  emith_eor_r_imm(t, 0x02000000 >> 18);
+  return t;
+}
+
+// get a register for accessing @(offs,R15), returns the offset to use with it
+static int emit_stack_ptr(int offs, int *hr)
+{
+  int x = guest_regs[SHR_SPH].vreg;
+
+  if (x < 0) {
+    int sp = rcache_get_reg(SHR_SP, RC_GR_READ, NULL);
+    // one that is kept in calls if there is no better use for it
+    x = rcache_allocate(1, 6);
+    if (x < 0)
+      x = rcache_allocate_temp();
+    rcache_add_vreg_alias(x, SHR_SPH);
+    rcache_lock_vreg(x);
+    *hr = cache_regs[x].hreg;
+#ifdef DRC_RAM_CONST
+    stack.hofs = emit_ram_base(*hr, drc_sdram, 0x02000000);
+    emith_add_r_r_ptr(*hr, sp);
+    if (stack.hofs >= 0x8000 - 3*STACK_MAX_POS || stack.hofs < -0x8000 + 3*STACK_MAX_POS) {
+      emith_add_r_r_ptr_imm(*hr, *hr, stack.hofs);
+      stack.hofs = 0;
+    }
+    stack.hpos = stack.pos;
+#else
+    // R15 may be below work RAM where the access isn't, so mask that address
+    int t = rcache_get_tmp(), pos = offs & ~3;
+    if (pos < 0)
+      emith_sub_r_r_imm(t, sp, -pos);
+    else
+      emith_add_r_r_imm(t, sp, pos);
+    emit_ram_offset(t, t);
+    emith_ctx_read_ptr(*hr, offsetof(SH2, p_sdram));
+    emith_add_r_r_ptr(*hr, t);
+    rcache_free_tmp(t);
+    stack.hpos = stack.pos + pos;
+#endif
+  } else
+    rcache_lock_vreg(x);
+  cache_regs[x].stamp = rcache_counter;
+  *hr = cache_regs[x].hreg;
+  return stack.pos + offs - stack.hpos + stack.hofs;
+}
+
+// rd = @(offs,R15), rd < 0 -> return a temp
+static int emit_stack_read(sh2_reg_e rd, int offs, int size)
+{
+  int hr, ptr;
+
+  offs = emit_stack_ptr(offs, &ptr);
+  if (rd == SHR_TMP)
+    hr = rcache_get_tmp();
+  else
+    hr = rcache_get_reg(rd, RC_GR_WRITE, NULL);
+  switch (size & MF_SIZEMASK) {
+  case 0: emith_read8s_r_r_offs(hr, ptr, MEM_BE2(offs)); break; // 8
+  case 1: emith_read16s_r_r_offs(hr, ptr, offs);         break; // 16
+  case 2: emith_read_r_r_offs(hr, ptr, offs); emit_le_swap(hr); break;
+  }
+  rcache_set_x16(hr, (size & MF_SIZEMASK) < 2, 0);
+  if (size & MF_POSTINCR)
+    emit_add_r_imm(SHR_SP, 1 << (size & MF_SIZEMASK));
+  return hr;
+}
+
+// @(offs,R15) = rd, rd < 0 -> write arg1
+static void emit_stack_write(sh2_reg_e rd, int offs, int size)
+{
+  int hr, ptr, tmp;
+
+  if (rd == SHR_TMP) {
+    host_arg2reg(hr, 1);
+  } else
+    hr = rcache_get_reg(rd, RC_GR_READ, NULL);
+  if (size & MF_PREDECR)
+    offs -= 1 << (size & MF_SIZEMASK);
+  offs = emit_stack_ptr(offs, &ptr);
+  switch (size & MF_SIZEMASK) {
+  case 0: emith_write8_r_r_offs(hr, ptr, MEM_BE2(offs)); break; // 8
+  case 1: emith_write16_r_r_offs(hr, ptr, offs);         break; // 16
+  case 2:
+    tmp = rcache_get_tmp();
+    emith_ror(tmp, hr, 16);
+    emith_write_r_r_offs(tmp, ptr, offs);
+    rcache_free_tmp(tmp);
+    break;
+  }
+  if (size & MF_PREDECR)
+    emit_sub_r_imm(SHR_SP, 1 << (size & MF_SIZEMASK));
+}
 #endif
 
 static int emit_memhandler_read(int size)
@@ -2846,41 +3287,6 @@ static int emit_memhandler_read(int size)
   // must writeback cycles for poll detection stuff
   if (guest_regs[SHR_SR].vreg != -1)
     rcache_unmap_vreg(guest_regs[SHR_SR].vreg);
-#endif
-#if SH2_HOST_RAM_FASTPATH
-  if ((size & (MF_POLLING|MF_RAMHINT)) == MF_RAMHINT) {
-    // stack reads: work RAM inline, anything else through sh2_drc_read*
-    int arg0, t, t2;
-    host_arg2reg(arg0, 0);
-    t = rcache_get_tmp();
-    t2 = rcache_get_tmp();
-    emit_ram_check(t, arg0, size);
-    emith_tst_r_r(t, t);
-    EMITH_JMP3_START(DCOND_NE);
-      emith_ctx_read_ptr(t2, offsetof(SH2, p_sdram));
-      emit_ram_offset(t, arg0);
-      if ((size & MF_SIZEMASK) == 0)
-        emit_le_ptr8(t);
-      emith_add_r_r_ptr(t2, t);
-      switch (size & MF_SIZEMASK) {
-      case 0: emith_read8s_r_r_offs(RET_REG, t2, 0); break;
-      case 1: emith_read16s_r_r_offs(RET_REG, t2, 0); break;
-      case 2: emith_read_r_r_offs(RET_REG, t2, 0); emit_le_swap(RET_REG); break;
-      }
-    EMITH_JMP3_MID(DCOND_NE);
-      switch (size & MF_SIZEMASK) {
-      case 0: emith_call(sh2_drc_read8);  break;
-      case 1: emith_call(sh2_drc_read16); break;
-      case 2: emith_call(sh2_drc_read32); break;
-      }
-    EMITH_JMP3_END();
-    rcache_free_tmp(t);
-    rcache_free_tmp(t2);
-    rcache_invalidate_tmp();
-    hr = rcache_get_tmp_ret();
-    rcache_set_x16(hr, (size & MF_SIZEMASK) < 2, 0);
-    return hr;
-  }
 #endif
   rcache_invalidate_tmp();
 
@@ -2926,6 +3332,10 @@ static int emit_memhandler_read_rr(SH2 *sh2, sh2_reg_e rd, sh2_reg_e rs, s32 off
   int hr, hr2;
   u32 val;
 
+#if STACK_INLINE
+  if (stack.op && rs == SHR_SP)
+    return emit_stack_read(rd, offs, size);
+#endif
 #if PROPAGATE_CONSTANTS
   if (emit_get_rom_data(sh2, rs, offs, size, &val)) {
     if (rd == SHR_TMP) {
@@ -2942,7 +3352,7 @@ static int emit_memhandler_read_rr(SH2 *sh2, sh2_reg_e rd, sh2_reg_e rs, s32 off
   }
 
   val = size & MF_POSTINCR;
-  hr = emit_get_rbase_and_offs(sh2, rs, val ? RC_GR_RMW : RC_GR_READ, &offs);
+  hr = emit_get_rbase_and_offs(sh2, rs, val ? RC_GR_RMW : RC_GR_READ, size, &offs);
   if (hr != -1) {
     if (rd == SHR_TMP)
       hr2 = rcache_get_tmp();
@@ -2977,8 +3387,6 @@ static int emit_memhandler_read_rr(SH2 *sh2, sh2_reg_e rd, sh2_reg_e rs, s32 off
     if (offs || hr != hr2)
       emith_add_r_r_imm(hr, hr2, offs);
   }
-  if (rs == SHR_SP)
-    size |= MF_RAMHINT;
   hr = emit_memhandler_read(size);
 
   if (rd == SHR_TMP)
@@ -2999,18 +3407,24 @@ static void emit_memhandler_write_rr(SH2 *sh2, sh2_reg_e rd, sh2_reg_e rs, s32 o
   int hr, hr2;
   u32 val;
 
+#if STACK_INLINE
+  if (stack.op && rs == SHR_SP) {
+    emit_stack_write(rd, offs, size);
+    return;
+  }
+#endif
   if (rd == SHR_TMP) {
     host_arg2reg(hr2, 1); // already locked and prepared by caller
   } else if ((size & MF_PREDECR) && rd == rs) { // must avoid caching rd in arg1
     hr2 = rcache_get_reg_arg(1, rd, &hr);
-    if (hr != hr2) {
+    if (hr != hr2)
       emith_move_r_r(hr2, hr);
-      rcache_free(hr2);
-    }
   } else
     hr2 = rcache_get_reg_arg(1, rd, NULL);
-  if (rd != SHR_TMP)
-    rcache_unlock(guest_regs[rd].vreg); // unlock in case rd is in arg0
+  // unlock in case rd is in arg0. NJEMU: never arg1, or it is taken for the
+  // new value of rs, or for T, if no other temp is free
+  if (rd != SHR_TMP && guest_regs[rd].vreg != reg_map_host[hr2])
+    rcache_unlock(guest_regs[rd].vreg);
 
   if (gconst_get(rs, &val) && !rcache_is_cached(rs)) {
     hr = rcache_get_tmp_arg(0);
@@ -3195,9 +3609,16 @@ static uint32_t REGPARM(3) sh2_drc_divu64(uint32_t dh, uint32_t *dl, uint32_t ds
   }
 }
 
+// NJEMU: right for MIN_INT, too. GCC takes abs() for positive, and left the
+// checks for MIN_INT in the functions below out of the PSP build
+static inline uint32_t div_abs(int32_t v)
+{
+  return v < 0 ? -(uint32_t)v : v;
+}
+
 static uint32_t REGPARM(3) sh2_drc_divs32(int32_t dv, uint32_t *dt, int32_t ds)
 {
-  uint32_t adv = abs(dv), ads = abs(ds)>>16;
+  uint32_t adv = div_abs(dv), ads = div_abs(ds)>>16;
   if (likely(ads > adv>>16 && ds != 0x80000000 && (int16_t)ds == 0)) {
     // good case: no overflow, divisor not 0 and not MIN_INT, lower 16 bits 0
     uint32_t quot = adv / ads, rem = adv - (quot * ads);
@@ -3227,10 +3648,9 @@ static uint32_t REGPARM(3) sh2_drc_divs32(int32_t dv, uint32_t *dt, int32_t ds)
 static uint32_t REGPARM(3) sh2_drc_divs64(int32_t dh, uint32_t *dl, int32_t ds)
 {
   int64_t _dv = *dl | ((int64_t)dh << 32);
-  uint32_t ads = abs(ds);
-  if (likely(_dv >= 0 && ads > _dv>>32 && ds != 0x80000000) ||
-      likely(_dv < 0 && ads > -_dv>>32 && ds != 0x80000000)) {
-    uint64_t adv = (_dv < 0 ? -_dv : _dv); // no llabs in older toolchains
+  uint64_t adv = (_dv < 0 ? -(uint64_t)_dv : _dv); // no llabs in older toolchains
+  uint32_t ads = div_abs(ds);
+  if (likely(ads > adv>>32 && ds != 0x80000000)) {
     // good case: no overflow, divisor not 0 and not MIN_INT
     uint32_t quot = adv / ads, rem = adv - ((uint64_t)quot * ads);
     int m1 = (rem ? dh^ds : ds) < 0;
@@ -3330,6 +3750,14 @@ static void emit_branch_linkage_code(SH2 *sh2, struct block_desc *block, int tca
       if (links[u].bl)
         links[u].bl->blx = tcache_ptr;
       emith_jump_patch(links[u].ptr, tcache_ptr, NULL);
+#if STACK_INLINE
+      if (links[u].mask & 0x4) {
+        target = sh2_drc_stack_exit;
+        tmp = rcache_get_tmp_arg(1);
+        emith_move_r_ptr_imm(tmp, (uptr)stack.block);
+        rcache_free_tmp(tmp);
+      }
+#endif
       tmp = rcache_get_tmp_arg(0);
       emith_move_r_imm(tmp, links[u].pc & ~1);
       rcache_free_tmp(tmp);
@@ -3346,14 +3774,24 @@ static void emit_branch_linkage_code(SH2 *sh2, struct block_desc *block, int tca
   rcache_free_tmp(t_); \
 }
 
-#define FLUSH_CYCLES(sr) \
+#define FLUSH_CYCLES(sr) do { \
   if (cycles > 0) \
     emith_sub_r_imm(sr, cycles << 12); \
   else if (cycles < 0) /* may happen after a branch not taken */ \
     emith_add_r_imm(sr, -cycles << 12); \
   cycles = 0; \
+} while (0)
+
+// NJEMU: memory handlers may look at the cycles, stack accesses don't use them
+#define HANDLER_CYCLES(sr) do { \
+  if (!stack.op) \
+    FLUSH_CYCLES(sr); \
+} while (0)
 
 static void *dr_get_pc_base(u32 pc, SH2 *sh2);
+#if SH2_HOST_RAM_FASTPATH
+static void dr_ram_code_found(void);
+#endif
 static void sh2_smc_rm_blocks(u32 a, int len, int tcache_id, int free);
 
 static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
@@ -3385,6 +3823,9 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
   static struct linkage pinned_loops[MAX_LOCAL_TARGETS/16];
   int pinned_loop_count = 0;
 #endif
+#if LOOP_DETECTION
+  struct linkage poll_loop; // NJEMU: where a poll loop's own back jump goes
+#endif
 
   // PC of current, first, last SH2 insn
   u32 pc, base_pc, end_pc;
@@ -3400,11 +3841,18 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
   int tmp, tmp2;
   int cycles;
   int i, v;
-  u32 u, m1, m2, m3, m4;
+  int in_ram; // the code is where it can be overwritten
+  u32 u, m1, m2, m3, m4, m5;
   int op;
-  u16 crc;
+  u64 crc;
 
   base_pc = sh2->pc;
+  in_ram = SH2_HOST_IS_RAM(base_pc) || SH2_HOST_IS_DA(base_pc);
+
+#if SH2_HOST_RAM_FASTPATH
+  if (!drc_ram_code && SH2_HOST_IS_RAM(base_pc))
+    dr_ram_code_found();
+#endif
 
   // get base/validate PC
   dr_pc_base = dr_get_pc_base(base_pc, sh2);
@@ -3420,9 +3868,12 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
   if (base_literals == end_literals) // map empty lit section to end of code
     base_literals = end_literals = end_pc;
 
+  dr_reserve_lists();
+
   // if there is already a translated but inactive block, reuse it
-  block = dr_find_inactive_block(tcache_id, crc, base_pc, end_pc - base_pc,
-    base_literals, end_literals - base_literals);
+  block = stack_replace ? NULL :
+    dr_find_inactive_block(tcache_id, crc, base_pc, end_pc - base_pc,
+      base_literals, end_literals - base_literals);
 
 #if (DRC_DEBUG & (256|512))
   // remove any (partial) old blocks which might get in the way, to make sure
@@ -3440,7 +3891,7 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
   }
 
   // collect branch_targets that don't land on delay slots
-  m1 = m2 = m3 = m4 = v = op = 0;
+  m1 = m2 = m3 = m4 = m5 = v = op = 0;
   for (pc = base_pc, i = 0; pc < end_pc; i++, pc += 2) {
     if (op_flags[i] & OF_DELAY_OP)
       op_flags[i] &= ~OF_BTARGET;
@@ -3475,13 +3926,22 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
     // f. loading constants into registers inside the loop is allowed
     // g. a delay/poll loop must have a conditional branch somewhere
     // h. an idle loop must not have a conditional branch
+    // i. NJEMU: the only conditional branch of a delay loop is BF back to its
+    //    start, and nothing but DT modifies its reg and T. For all others
+    //    emith_sh2_delay_loop() has the wrong number of turns or cycles
+    // j. NJEMU: there is no LDC SR in the delay slot of the back jump, which
+    //    would go through the dispatcher (see the test for interrupts below)
+    // k. NJEMU: a loop takes nothing but the poll/delay reg and SR over into
+    //    its next turn: what condition f allows isn't used before it is set.
+    //    A poll insn in the delay slot of the back jump is the only insn of
+    //    condition c (scan_block doesn't look there)
     if (op_flags[i] & OF_BTARGET) {
       // possible loop entry point
       drcf.loop_type = op_flags[i] & OF_LOOP;
       drcf.pending_branch_direct = drcf.pending_branch_indirect = 0;
       op = OF_IDLE_LOOP; // loop type
       v = i;
-      m1 = m2 = m3 = m4 = 0;
+      m1 = m2 = m3 = m4 = m5 = 0;
       if (!drcf.loop_type)   // reset basic loop it it isn't recognized as loop
         op_flags[i] &= ~OF_BASIC_LOOP;
     }
@@ -3489,13 +3949,19 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
       // calculate reg masks for loop pinning
       m4 |= ops[i].source & ~m3;
       m3 |= ops[i].dest;
+      if (!(op_flags[i] & OF_DELAY_INSN))
+        m5 |= ops[i].dest;   // what others than DT modify, condition i
       // detect loop type, and store poll/delay register
       if (op_flags[i] & OF_POLL_INSN) {
+        if (m1)
+          m2 |= BITMASK1(SHR_MEM); // not the only one, condition k
         op = OF_POLL_LOOP;
         m1 |= ops[i].dest;   // loop poll/delay regs
       } else if (op_flags[i] & OF_DELAY_INSN) {
         op = OF_DELAY_LOOP;
         m1 |= ops[i].dest;
+        if (op_flags[i] & OF_DELAY_OP)
+          m5 |= BITMASK1(SHR_T);                // T is tested before DT, cond. i
       } else if (ops[i].op != OP_LOAD_POOL && ops[i].op != OP_LOAD_CONST
               && (ops[i].op != OP_MOVE || op != OF_POLL_LOOP)) {
         // not (MOV @(PC) or MOV # or (MOV reg and poll)),   condition f
@@ -3508,13 +3974,23 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
         else
           op_flags[v] &= ~OF_BASIC_LOOP;        // no basic loop
       }
-      if (OP_ISBRACND(ops[i].op))
+      if (OP_ISBRACND(ops[i].op)) {
         drcf.pending_branch_indirect = 1;       // conditions g,h - cond.branch
+        if (ops[i].op == OP_BRANCH_CT || ops[i].imm != base_pc + 2*v)
+          m5 |= BITMASK1(SHR_T);                // condition i
+      }
       // poll/idle loops terminate with their backwards branch to the loop start
       if (drcf.pending_branch_direct && !(op_flags[i+1] & OF_DELAY_OP)) {
+        if (op == OF_DELAY_LOOP && (m1 & m5))
+          op = 0;                               // condition i
+        m2 |= m3 & m4;                          // condition k
         m2 &= ~(m1 | BITMASK3(SHR_PC, SHR_SR, SHR_T)); // conditions d,e + g,h
         if (m2 || ((op == OF_IDLE_LOOP) == (drcf.pending_branch_indirect)))
           op = 0;                               // conditions not met
+        if (ops[i].op == OP_LDC && (ops[i].dest & BITMASK1(SHR_SR))) {
+          op = 0;                               // condition j
+          op_flags[v] &= ~OF_BASIC_LOOP;
+        }
         op_flags[v] = (op_flags[v] & ~OF_LOOP) | op; // set loop type
         drcf.loop_type = 0;
 #if LOOP_OPTIMIZER
@@ -3533,7 +4009,10 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
 #endif
   }
 
-  tcache_ptr = dr_prepare_cache(tcache_id, (end_pc - base_pc) / 2, branch_target_count);
+  // NJEMU: one more for the stack checks
+  tcache_ptr = dr_prepare_cache(tcache_id, (end_pc - base_pc) / 2 + STACK_INLINE,
+    branch_target_count);
+  emith_flush();
 #if (DRC_DEBUG & 4)
   tcache_dsm_ptrs[tcache_id] = tcache_ptr;
 #endif
@@ -3542,6 +4021,14 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
     base_literals, end_literals-base_literals, crc, sh2->is_slave, &blkid_main);
   if (block == NULL)
     return NULL;
+#if STACK_INLINE
+  // it may have been removed just now, to make room, or have changed (in RAM)
+  if (stack_replace == block || (stack_replace && (!dr_same_crc(stack_replace, crc) ||
+      stack_replace->addr != base_pc || stack_replace->size != end_pc - base_pc)))
+    stack_replace = NULL;
+  stack.block = stack_replace ? stack_replace : block;
+  stack.block->stack_known = stack_slow_count;
+#endif
 
   block_entry_ptr = tcache_ptr;
   dbg(2, "== %csh2 block #%d,%d %08x-%08x,%08x-%08x -> %p", sh2->is_slave ? 's' : 'm',
@@ -3555,6 +4042,9 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
 #if LOOP_OPTIMIZER
   pinned_loops[pinned_loop_count].pc = -1;
   pinned_loop_count = 0;
+#endif
+#if LOOP_DETECTION
+  poll_loop = (struct linkage) { .pc = -1 };
 #endif
 
   // -------------------------------------------------
@@ -3610,6 +4100,16 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
       drcf.loop_type = op_flags[i] & OF_LOOP;
       drcf.delay_reg = -1;
       drcf.polling = (drcf.loop_type == OF_POLL_LOOP ? MF_POLLING : 0);
+      poll_loop.pc = -1;
+      if (drcf.polling) {
+        // NJEMU: whatever leads to a poll loop but its own back jump comes by
+        // here, and the host counts its turns from the next poll on
+        sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
+        emith_or_r_imm(sr, SH2_NO_POLLING);
+        rcache_flush();
+        emith_flush();
+        poll_loop = (struct linkage) { .pc = pc, .ptr = tcache_ptr };
+      }
 #endif
 
       rcache_clean();
@@ -3670,6 +4170,16 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
       } else
 #endif
       {
+#if STACK_INLINE
+        // NJEMU: check R15. The first part goes before the cycles, for MIPS
+        // to have something to put into the delay slot
+        tmp2 = -1;
+        if (blx_target_count < ARRAY_SIZE(blx_targets)-1) {
+          tmp = stack_plan(dr_pc_base, pc, op_flags, i, end_pc);
+          if (tmp <= 0)
+            tmp2 = emit_stack_check(tmp);
+        }
+#endif
         if (blx_target_count < ARRAY_SIZE(blx_targets)) {
           // exit via stub in blx table (saves some 1-3 insns in the main flow)
           emith_cmp_r_imm(sr, 0);
@@ -3686,6 +4196,16 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
           EMITH_SJMP_END(DCOND_GE);
           rcache_free_tmp(tmp);
         }
+#if STACK_INLINE
+        if (tmp2 >= 0) {
+          emith_and_r_imm(tmp2, 0xffff);
+          emith_tst_r_r(tmp2, tmp2);
+          blx_targets[blx_target_count++] =
+              (struct linkage) { .pc = pc, .ptr = tcache_ptr, .mask = 0x4 };
+          emith_jump_cond_patchable(DCOND_NE, tcache_ptr);
+          rcache_free_tmp(tmp2);
+        }
+#endif
       }
 
 #if (DRC_DEBUG & 32)
@@ -3774,6 +4294,16 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
     pc += 2;
 #if (DRC_DEBUG & 2)
     insns_compiled++;
+#endif
+#if STACK_INLINE
+    stack.op = 0;
+    if (i < stack.end) {
+      stack.pos += stack.change;
+      stack.change = (opd->dest & BITMASK1(SHR_SP) ? stack_change(op) : 0);
+      tmp = stack_access(op, &tmp2);
+      stack.op = tmp && !(tmp == STACK_READ && drcf.polling) &&
+                        !(tmp == STACK_WRITE && drc_ram_code);
+    }
 #endif
     if (skip_op > 0) {
       skip_op--;
@@ -3929,8 +4459,9 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
       // pop SR
       tmp = emit_memhandler_read_rr(sh2, SHR_TMP, SHR_SP, 0, 2 | MF_POSTINCR);
       sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-      emith_write_sr(sr, tmp);
+      emit_write_sr(sr, tmp);
       rcache_free_tmp(tmp);
+      drcf.Mflag = FLG_UNKNOWN; // NJEMU: DIV1 may be in the delay slot
       drcf.test_irq = 1;
       drcf.pending_branch_indirect = 1;
       goto end_op;
@@ -3964,15 +4495,13 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
 
     case OP_LOAD_POOL:
 #if PROPAGATE_CONSTANTS
-      if ((opd->imm && opd->imm >= base_pc && opd->imm < end_literals) ||
+      // NJEMU: all of the literal must be in the range that is tracked, which
+      // can end in the middle of it: writes to the rest would go unnoticed
+      if ((opd->imm && opd->imm >= base_pc &&
+           opd->imm + opd->size * 2 <= end_literals) ||
           p32x_sh2_mem_is_rom(opd->imm, sh2))
       {
-        // literal pools are data: read them through the data view when it
-        // differs from the code view
-        if (opd->size == 2)
-          u = sh2_host_split_code_data ? p32x_sh2_read32(opd->imm, sh2) : FETCH32(opd->imm);
-        else
-          u = sh2_host_split_code_data ? (s16)p32x_sh2_read16(opd->imm, sh2) : (s16)FETCH_OP(opd->imm);
+        u = dr_read_literal(dr_pc_base, opd->imm, opd->size, sh2);
         gconst_new(GET_Rn(), u);
       }
       else
@@ -4178,7 +4707,8 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
         goto end_op;
       case 0x0f: // MAC.L   @Rm+,@Rn+  0000nnnnmmmm1111
         emit_indirect_read_double(sh2, &tmp, &tmp2, GET_Rn(), GET_Rm(), 2);
-        sr = rcache_get_reg(SHR_SR, RC_GR_READ, NULL);
+        sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
+        emith_sync_t(sr); // NJEMU: emith_sh2_macl() changes the host flags
         tmp3 = rcache_get_reg(SHR_MACL, RC_GR_RMW, NULL);
         tmp4 = rcache_get_reg(SHR_MACH, RC_GR_RMW, NULL);
         emith_sh2_macl(tmp3, tmp4, tmp, tmp2, sr);
@@ -4191,7 +4721,7 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
     /////////////////////////////////////////////
     case 0x01: // MOV.L Rm,@(disp,Rn) 0001nnnnmmmmdddd
       sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-      FLUSH_CYCLES(sr);
+      HANDLER_CYCLES(sr);
       emit_memhandler_write_rr(sh2, GET_Rm(), GET_Rn(), (op & 0x0f) * 4, 2);
       goto end_op;
 
@@ -4202,14 +4732,14 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
       case 0x01: // MOV.W Rm,@Rn        0010nnnnmmmm0001
       case 0x02: // MOV.L Rm,@Rn        0010nnnnmmmm0010
         sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-        FLUSH_CYCLES(sr);
+        HANDLER_CYCLES(sr);
         emit_memhandler_write_rr(sh2, GET_Rm(), GET_Rn(), 0, op & 3);
         goto end_op;
       case 0x04: // MOV.B Rm,@-Rn       0010nnnnmmmm0100
       case 0x05: // MOV.W Rm,@-Rn       0010nnnnmmmm0101
       case 0x06: // MOV.L Rm,@-Rn       0010nnnnmmmm0110
         sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-        FLUSH_CYCLES(sr);
+        HANDLER_CYCLES(sr);
         emit_memhandler_write_rr(sh2, GET_Rm(), GET_Rn(), 0, (op & 3) | MF_PREDECR);
         goto end_op;
       case 0x07: // DIV0S Rm,Rn         0010nnnnmmmm0111
@@ -4729,8 +5259,9 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
           emith_invalidate_t();
           tmp2 = emit_memhandler_read_rr(sh2, SHR_TMP, GET_Rn(), 0, 2 | MF_POSTINCR);
           sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-          emith_write_sr(sr, tmp2);
+          emit_write_sr(sr, tmp2);
           rcache_free_tmp(tmp2);
+          drcf.Mflag = FLG_UNKNOWN;
           drcf.test_irq = 1;
         } else
           emit_memhandler_read_rr(sh2, tmp, GET_Rn(), 0, 2 | MF_POSTINCR);
@@ -4821,14 +5352,16 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
           emith_invalidate_t();
           sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
           tmp = rcache_get_reg(GET_Rn(), RC_GR_READ, NULL);
-          emith_write_sr(sr, tmp);
+          emit_write_sr(sr, tmp);
+          drcf.Mflag = FLG_UNKNOWN;
           drcf.test_irq = 1;
         } else
           emit_move_r_r(tmp2, GET_Rn());
         goto end_op;
       case 0x0f: // MAC.W @Rm+,@Rn+  0100nnnnmmmm1111
         emit_indirect_read_double(sh2, &tmp, &tmp2, GET_Rn(), GET_Rm(), 1);
-        sr = rcache_get_reg(SHR_SR, RC_GR_READ, NULL);
+        sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
+        emith_sync_t(sr); // NJEMU: emith_sh2_macw() changes the host flags
         tmp3 = rcache_get_reg(SHR_MACL, RC_GR_RMW, NULL);
         tmp4 = rcache_get_reg(SHR_MACH, RC_GR_RMW, NULL);
         emith_sh2_macw(tmp3, tmp4, tmp, tmp2, sr);
@@ -4841,7 +5374,7 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
     /////////////////////////////////////////////
     case 0x05: // MOV.L @(disp,Rm),Rn 0101nnnnmmmmdddd
       sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-      FLUSH_CYCLES(sr);
+      HANDLER_CYCLES(sr);
       emit_memhandler_read_rr(sh2, GET_Rn(), GET_Rm(), (op & 0x0f) * 4, 2 | drcf.polling);
       goto end_op;
 
@@ -4856,7 +5389,7 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
       case 0x05: // MOV.W @Rm+,Rn       0110nnnnmmmm0101
       case 0x06: // MOV.L @Rm+,Rn       0110nnnnmmmm0110
         sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-        FLUSH_CYCLES(sr);
+        HANDLER_CYCLES(sr);
         tmp = ((op & 7) >= 4 && GET_Rn() != GET_Rm()) ? MF_POSTINCR : drcf.polling;
         emit_memhandler_read_rr(sh2, GET_Rn(), GET_Rm(), 0, (op & 3) | tmp);
         goto end_op;
@@ -4943,14 +5476,14 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
       case 0x0000: // MOV.B R0,@(disp,Rn)  10000000nnnndddd
       case 0x0100: // MOV.W R0,@(disp,Rn)  10000001nnnndddd
         sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-        FLUSH_CYCLES(sr);
+        HANDLER_CYCLES(sr);
         tmp = (op & 0x100) >> 8;
         emit_memhandler_write_rr(sh2, SHR_R0, GET_Rm(), (op & 0x0f) << tmp, tmp);
         goto end_op;
       case 0x0400: // MOV.B @(disp,Rm),R0  10000100mmmmdddd
       case 0x0500: // MOV.W @(disp,Rm),R0  10000101mmmmdddd
         sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-        FLUSH_CYCLES(sr);
+        HANDLER_CYCLES(sr);
         tmp = (op & 0x100) >> 8;
         emit_memhandler_read_rr(sh2, SHR_R0, GET_Rm(), (op & 0x0f) << tmp, tmp | drcf.polling);
         goto end_op;
@@ -5021,21 +5554,21 @@ static void REGPARM(2) *sh2_translate_impl(SH2 *sh2, int tcache_id)
         sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
         FLUSH_CYCLES(sr);
         tmp = emit_indirect_indexed_read(sh2, SHR_TMP, SHR_R0, SHR_GBR, 0);
-        tmp2 = rcache_get_tmp_arg(1);
+        tmp2 = rcache_get_tmp_arg_from(1, tmp);
         emith_and_r_r_imm(tmp2, tmp, (op & 0xff));
         goto end_rmw_op;
       case 0x0e00: // XOR.B #imm,@(R0,GBR)  11001110iiiiiiii
         sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
         FLUSH_CYCLES(sr);
         tmp = emit_indirect_indexed_read(sh2, SHR_TMP, SHR_R0, SHR_GBR, 0);
-        tmp2 = rcache_get_tmp_arg(1);
+        tmp2 = rcache_get_tmp_arg_from(1, tmp);
         emith_eor_r_r_imm(tmp2, tmp, (op & 0xff));
         goto end_rmw_op;
       case 0x0f00: // OR.B  #imm,@(R0,GBR)  11001111iiiiiiii
         sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
         FLUSH_CYCLES(sr);
         tmp = emit_indirect_indexed_read(sh2, SHR_TMP, SHR_R0, SHR_GBR, 0);
-        tmp2 = rcache_get_tmp_arg(1);
+        tmp2 = rcache_get_tmp_arg_from(1, tmp);
         emith_or_r_r_imm(tmp2, tmp, (op & 0xff));
       end_rmw_op:
         rcache_free_tmp(tmp);
@@ -5070,6 +5603,29 @@ end_op:
     if (op_flags[i+1] & OF_DELAY_OP) {
       do_host_disasm(tcache_id);
       continue;
+    }
+
+    // NJEMU: LDC SR in the delay slot of a branch with a fixed target. An
+    // interrupt it lets through is taken where the branch leads to, so that is
+    // left to the dispatcher, like the target of an indirect branch
+    if (drcf.test_irq && drcf.pending_branch_direct && opd->op == OP_LDC) {
+      struct op_data *opd_b = opd-1;
+
+      if (OP_ISBRACND(opd_b->op)) {
+        // LDC has changed T: the branch looks at the saved one
+        sr  = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
+        tmp = rcache_get_reg(SHR_PC, RC_GR_WRITE, NULL);
+        emith_move_r_imm(tmp, pc);
+        tmp2 = (opd_b->op == OP_BRANCH_CF ? DCOND_NE : DCOND_EQ);
+        emith_tst_r_imm(sr, T_save);
+        EMITH_SJMP_START(tmp2);
+        emith_move_r_imm(tmp, opd_b->imm);
+        emith_sub_r_imm(sr, 1 << 12); // taken, one more cycle
+        EMITH_SJMP_END(tmp2);
+      } else
+        emit_move_r_imm32(SHR_PC, opd_b->imm);
+      drcf.pending_branch_direct = 0;
+      drcf.pending_branch_indirect = 1;
     }
 
     // test irq?
@@ -5111,11 +5667,16 @@ end_op:
 
 #if CALL_STACK
       void *rtsadd = NULL, *rtsret = NULL;
-      if ((opd_b->dest & BITMASK1(SHR_PR)) && pc+2 < end_pc) {
+      if ((opd_b->dest & BITMASK1(SHR_PR)) && pc+2 < end_pc && !in_ram &&
+          (opd == opd_b || !(opd->dest & BITMASK1(SHR_PR)))) {
         // BSR - save rts data
+        // NJEMU: unless PR is written in the delay slot. RTS leads to there,
+        // not back to here. Nor in RAM: the code behind the call may have
+        // changed just before it, and what is here is the old one.
+        // The distance to that code doesn't always fit into 8 bits
         tmp = rcache_get_tmp_arg(1);
         rtsadd = tcache_ptr;
-        emith_move_r_imm_s8_patchable(tmp, 0);
+        emith_move_r_imm_s16_patchable(tmp, 0);
         rcache_clean_tmp();
         rcache_invalidate_tmp();
         emith_call(sh2_drc_dispatcher_call);
@@ -5123,9 +5684,12 @@ end_op:
       }
 #endif
 
-      // XXX move below cond test if not changing host cond (MIPS delay slot)?
       sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
-      FLUSH_CYCLES(sr);
+#ifdef EMITH_TST_T_KEEPS_CYCLES
+      // NJEMU: counting the cycles last puts that into the branch's delay slot
+      if (!OP_ISBRACND(opd_b->op) || cycles > 16)
+#endif
+        FLUSH_CYCLES(sr);
       rcache_clean();
 
       if (OP_ISBRACND(opd_b->op)) {
@@ -5144,6 +5708,7 @@ end_op:
               emith_bic_r_imm(sr, T);
           }
         }
+        FLUSH_CYCLES(sr);
       } else
         emith_sync_t(sr);
       // no modification of host status/flags between here and branching!
@@ -5155,6 +5720,13 @@ end_op:
         if (branch_targets[v].ptr) {
           // local backward jump, link here now since host PC is already known
           target = branch_targets[v].ptr;
+#if LOOP_DETECTION
+          if (poll_loop.pc == target_pc) {
+            // a poll loop's own back jump, which is the first one
+            target = poll_loop.ptr;
+            poll_loop.pc = -1;
+          }
+#endif
 #if LOOP_OPTIMIZER
           if (pinned_loops[pinned_loop_count].pc == target_pc) {
             // backward jump at end of optimized loop
@@ -5255,7 +5827,7 @@ end_op:
 
 #if CALL_STACK
       if (rtsadd)
-        emith_move_r_imm_s8_patch(rtsadd, tcache_ptr - (u8 *)rtsret);
+        emith_move_r_imm_s16_patch(rtsadd, tcache_ptr - (u8 *)rtsret);
 #endif
 
       // branch not taken, correct cycle count (now, cycles < 0)
@@ -5266,6 +5838,11 @@ end_op:
         emith_set_t(sr, opd_b->op == OP_BRANCH_CF);
 
       drcf.pending_branch_direct = 0;
+      // NJEMU: an illegal insn in the delay slot, a branch or RTE, has set
+      // these, too (data can look like that). Left set, they put a jump and a
+      // test for interrupts behind the next insn
+      drcf.pending_branch_indirect = 0;
+      drcf.test_irq = 0;
       if (target_pc >= base_pc && target_pc < pc)
         drcf.polling = drcf.loop_type = 0;
     }
@@ -5278,11 +5855,12 @@ end_op:
       struct op_data *opd_b = (op_flags[i] & OF_DELAY_OP) ? opd-1 : opd;
       void *rtsadd = NULL, *rtsret = NULL;
 
-      if ((opd_b->dest & BITMASK1(SHR_PR)) && pc+2 < end_pc) {
-        // JSR, BSRF - save rts data
+      if ((opd_b->dest & BITMASK1(SHR_PR)) && pc+2 < end_pc && !in_ram &&
+          (opd == opd_b || !(opd->dest & BITMASK1(SHR_PR)))) {
+        // JSR, BSRF - save rts data (see above)
         tmp = rcache_get_tmp_arg(1);
         rtsadd = tcache_ptr;
-        emith_move_r_imm_s8_patchable(tmp, 0);
+        emith_move_r_imm_s16_patchable(tmp, 0);
         rcache_clean_tmp();
         rcache_invalidate_tmp();
         emith_call(sh2_drc_dispatcher_call);
@@ -5315,7 +5893,7 @@ end_op:
 
 #if CALL_STACK
       if (rtsadd)
-        emith_move_r_imm_s8_patch(rtsadd, tcache_ptr - (u8 *)rtsret);
+        emith_move_r_imm_s16_patch(rtsadd, tcache_ptr - (u8 *)rtsret);
 #endif
 
       drcf.pending_branch_indirect = 0;
@@ -5368,6 +5946,11 @@ end_op:
   ring_alloc(&tcache_ring[tcache_id], tcache_ptr - block_entry_ptr);
   host_instructions_updated(block_entry_ptr, tcache_ptr, 1);
 
+#if STACK_INLINE
+  if (stack_replace)
+    dr_replace_block(stack_replace, block, tcache_id);
+  else
+#endif
   dr_activate_block(block, tcache_id, sh2->is_slave);
   emith_update_cache();
 
@@ -5415,6 +5998,51 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
   return ret;
 }
 
+#if STACK_INLINE
+// NJEMU: called by sh2_drc_stack_exit: at the label sh2->pc of the block bd R15
+// isn't in the part of work RAM where stack accesses are done in line. They go
+// through the memory handlers in this place from now on. For interrupts to be
+// taken where they would have been without all this, the block must have the
+// same labels and keep its place among others with the same code, so it is made
+// again as a whole and gets the new code. Returns where to go on, or NULL.
+static void REGPARM(2) *sh2_stack_refused(SH2 *sh2, struct block_desc *bd)
+{
+  u32 pc = sh2->pc;
+  int tcache_id, n;
+  struct block_entry *be = dr_get_entry(pc, sh2->is_slave, &tcache_id);
+
+  // the block might have been removed while it was running
+  while (be != NULL && (be->pc != pc || be < bd->entryp || be >= bd->entryp + bd->entry_count))
+    be = be->next;
+  if (be == NULL)
+    return NULL;
+
+  for (n = 0; n < stack_slow_count && n < STACK_SLOW_MAX && stack_slow[n] != pc; )
+    n++;
+  if (n >= bd->stack_known) { // else a return led to its old code
+    if (n == stack_slow_count) {
+      if (n < STACK_SLOW_MAX)
+        stack_slow[n] = pc;
+      stack_slow_count++;
+    }
+    stack_replace = bd;
+    sh2->pc = bd->addr;
+    if (sh2_translate(sh2, tcache_id) == NULL)
+      dr_failure();
+    sh2->pc = pc;
+    if (stack_replace == NULL) {
+      sh2_drc_jit_write_begin();
+      dr_rm_block_entry(bd, tcache_id, 0, 1);
+      dr_clear_branch_cache(tcache_id);
+      sh2_drc_jit_write_end();
+      return NULL;
+    }
+    stack_replace = NULL;
+  }
+  return be->tcache_ptr;
+}
+#endif
+
 // NJEMU: translate ahead of time. Entries go to the head of their hash
 // chain, so blocks translated before the emulation starts are the oldest:
 // a later translation covering the same address takes precedence, as it
@@ -5437,12 +6065,87 @@ int sh2_drc_pretranslate(SH2 *sh2, u32 pc)
   return ret != NULL;
 }
 
+#ifdef DRC_RAM_CONST
+// NJEMU: the start of sh2_drc_read* and sh2_drc_write*: access work RAM, or
+// Sprite RAM (0x04000000, 512 KB) and its mirrors, and return. The bits tested
+// are where emit_ram_check() moves them, for work RAM with those selecting
+// mirrors (29-27, now 10-8): games don't use these, so the address does it
+// without masking. Reads clobber a1 and a2, writes a2 and a3, which the map
+// lookup that follows reloads.
+static void emit_ram_access(int size, int is_write, int arg0, int arg1, int t, int base)
+{
+  static const u32 mask[3] = { 0x1fff, 0x3fff, 0x7fff };
+  int i, reg;
+  s32 lo;
+
+  emith_ror(t, arg0, 19);
+  emith_eor_r_imm(t, 0x40);
+  for (i = 0; i < 2; i++) {
+    // the base goes into the branch's delay slot
+    lo = i == 0 ? emit_ram_base(base, drc_sdram, 0x02000000) : emit_ram_base(base, drc_dram, 0);
+    emith_and_r_imm(t, mask[size] & (i == 0 ? 0x7fff : ~0x0700));
+    emith_tst_r_r(t, t);
+    EMITH_JMP_START(DCOND_NE);
+      reg = arg0;
+      if (i != 0) {
+        emit_ram_offset(t, arg0);
+        reg = t;
+      }
+      if (size == 0) {
+        emith_eor_r_r_imm(t, reg, 1);
+        reg = t;
+      }
+      emith_add_r_r_ptr(base, reg);
+      if (is_write)
+        switch (size) {
+        case 0: emith_write8_r_r_offs(arg1, base, lo); break;
+        case 1: emith_write16_r_r_offs(arg1, base, lo); break;
+        case 2: emit_le_swap(arg1); emith_write_r_r_offs(arg1, base, lo); break;
+        }
+      else
+        switch (size) {
+        case 0: emith_read8s_r_r_offs(RET_REG, base, lo); break;
+        case 1: emith_read16s_r_r_offs(RET_REG, base, lo); break;
+        case 2: emith_read_r_r_offs(RET_REG, base, lo); emit_le_swap(RET_REG); break;
+        }
+      emith_ret();
+    EMITH_JMP_END(DCOND_NE);
+    if (i == 0)
+      emith_eor_r_imm(t, 0x40 ^ 0x80);
+  }
+}
+#endif
+
+#if SH2_HOST_RAM_FASTPATH
+// NJEMU: translating the first block from work RAM. From now on (until the
+// helpers are made again for another game) writes look for translated code,
+// and so must all code there is, so it goes.
+static void dr_ram_code_found(void)
+{
+  drc_ram_code = 1;
+  sh2_drc_flush_all();
+#ifdef DRC_RAM_CONST
+  {
+    u8 *helper[3] = { (u8 *)sh2_drc_write8, (u8 *)sh2_drc_write16, (u8 *)sh2_drc_write32 };
+    int i;
+
+    for (i = 0; i < 3; i++) {
+      emith_jump_at(helper[i], drc_write_checked[i]);
+      host_instructions_updated(helper[i], helper[i] + emith_jump_at_size(), 1);
+    }
+  }
+#endif
+}
+#endif
+
 // NJEMU: start of sh2_drc_read*: load from work RAM (p_sdram) or Sprite RAM
 // (0x04000000, 512 KB, p_dram) and return. Clobbers a1 and a2, which the map
 // lookup that follows reloads.
 static void emit_ram_read_fastpath(int size, int arg0, int arg1, int arg2)
 {
-#if SH2_HOST_RAM_FASTPATH
+#ifdef DRC_RAM_CONST
+  emit_ram_access(size, 0, arg0, 0, arg1, arg2);
+#elif SH2_HOST_RAM_FASTPATH
   emit_ram_check(arg1, arg0, size);
   emith_tst_r_r(arg1, arg1);
   EMITH_JMP_START(DCOND_NE);
@@ -5573,22 +6276,52 @@ static void sh2_generate_utils(void)
   host_arg2reg(arg3, 3);
 
   // sh2_drc_write8(u32 a, u32 d)
+#ifdef DRC_RAM_CONST
+  drc_write_checked[0] = tcache_ptr;
+  emit_ram_write_fastpath(0, arg0, arg1, arg2, arg3);
+  emith_ctx_read_ptr(arg2, offsetof(SH2, write8_tab));
+  emith_sh2_wcall(arg0, arg1, arg2, arg3);
+  emith_flush();
+  sh2_drc_write8 = (void *)tcache_ptr;
+  emit_ram_access(0, 1, arg0, arg1, arg2, arg3);
+#else
   sh2_drc_write8 = (void *)tcache_ptr;
   emit_ram_write_fastpath(0, arg0, arg1, arg2, arg3);
+#endif
   emith_ctx_read_ptr(arg2, offsetof(SH2, write8_tab));
   emith_sh2_wcall(arg0, arg1, arg2, arg3);
   emith_flush();
 
   // sh2_drc_write16(u32 a, u32 d)
+#ifdef DRC_RAM_CONST
+  drc_write_checked[1] = tcache_ptr;
+  emit_ram_write_fastpath(1, arg0, arg1, arg2, arg3);
+  emith_ctx_read_ptr(arg2, offsetof(SH2, write16_tab));
+  emith_sh2_wcall(arg0, arg1, arg2, arg3);
+  emith_flush();
+  sh2_drc_write16 = (void *)tcache_ptr;
+  emit_ram_access(1, 1, arg0, arg1, arg2, arg3);
+#else
   sh2_drc_write16 = (void *)tcache_ptr;
   emit_ram_write_fastpath(1, arg0, arg1, arg2, arg3);
+#endif
   emith_ctx_read_ptr(arg2, offsetof(SH2, write16_tab));
   emith_sh2_wcall(arg0, arg1, arg2, arg3);
   emith_flush();
 
   // sh2_drc_write32(u32 a, u32 d)
+#ifdef DRC_RAM_CONST
+  drc_write_checked[2] = tcache_ptr;
+  emit_ram_write_fastpath(2, arg0, arg1, arg2, arg3);
+  emith_ctx_read_ptr(arg2, offsetof(SH2, write32_tab));
+  emith_sh2_wcall(arg0, arg1, arg2, arg3);
+  emith_flush();
+  sh2_drc_write32 = (void *)tcache_ptr;
+  emit_ram_access(2, 1, arg0, arg1, arg2, arg3);
+#else
   sh2_drc_write32 = (void *)tcache_ptr;
   emit_ram_write_fastpath(2, arg0, arg1, arg2, arg3);
+#endif
   emith_ctx_read_ptr(arg2, offsetof(SH2, write32_tab));
   emith_sh2_wcall(arg0, arg1, arg2, arg3);
   emith_flush();
@@ -5699,6 +6432,20 @@ static void sh2_generate_utils(void)
   emit_do_static_regs(1, arg2);
   emith_sh2_drc_exit();
   emith_flush();
+
+#if STACK_INLINE
+  // sh2_drc_stack_exit(u32 pc, struct block_desc *block)
+  sh2_drc_stack_exit = (void *)tcache_ptr;
+  emith_ctx_write(arg0, SHR_PC * 4);
+  emith_move_r_r_ptr(arg0, CONTEXT_REG);
+  emith_abicall(sh2_stack_refused);
+  emith_tst_r_r_ptr(RET_REG, RET_REG);
+  EMITH_SJMP_START(DCOND_EQ);
+  emith_jump_reg(RET_REG);
+  EMITH_SJMP_END(DCOND_EQ);
+  emith_ctx_read(arg0, SHR_PC * 4);
+  emith_flush(); // goes on with sh2_drc_dispatcher
+#endif
 
   // sh2_drc_dispatcher(u32 pc)
   sh2_drc_dispatcher = (void *)tcache_ptr;
@@ -5953,7 +6700,7 @@ static void sh2_smc_rm_blocks_impl(u32 a, int len, int tcache_id, int free)
 {
   struct block_list **blist, *entry, *next;
   u32 mask = RAM_SIZE(tcache_id) - 1;
-  u32 wtmask = ~0x20000000; // writethrough area mask
+  u32 wtmask = SH2_HOST_ADDR_MASK; // mask for writethrough area and mirrors
   u32 start_addr, end_addr;
   u32 start_lit, end_lit;
   struct block_desc *block;
@@ -5994,24 +6741,7 @@ static void sh2_smc_rm_blocks_impl(u32 a, int len, int tcache_id, int free)
     return;
   }
 
-#if BRANCH_CACHE
-  if (tcache_id)
-    memset32(sh2s[tcache_id-1].branch_cache, -1, sizeof(sh2s[0].branch_cache)/4);
-  else {
-    memset32(sh2s[0].branch_cache, -1, sizeof(sh2s[0].branch_cache)/4);
-    memset32(sh2s[1].branch_cache, -1, sizeof(sh2s[1].branch_cache)/4);
-  }
-#endif
-#if CALL_STACK
-  if (tcache_id) {
-    memset32(sh2s[tcache_id-1].rts_cache, -1, sizeof(sh2s[0].rts_cache)/4);
-    sh2s[tcache_id-1].rts_cache_idx = 0;
-  } else {
-    memset32(sh2s[0].rts_cache, -1, sizeof(sh2s[0].rts_cache)/4);
-    memset32(sh2s[1].rts_cache, -1, sizeof(sh2s[1].rts_cache)/4);
-    sh2s[0].rts_cache_idx = sh2s[1].rts_cache_idx = 0;
-  }
-#endif
+  dr_clear_branch_cache(tcache_id);
 }
 
 static void sh2_smc_rm_blocks(u32 a, int len, int tcache_id, int free)
@@ -6255,11 +6985,47 @@ void sh2_drc_get_code_range(uintptr_t *start, uintptr_t *helpers_end,
   *end = (uintptr_t)tcache + DRC_TCACHE_SIZE;
 }
 
+// generate the helper functions, the empty translation cache follows them
+static void dr_make_helpers(SH2 *sh2)
+{
+  int i;
+
+#if SH2_HOST_RAM_FASTPATH
+  drc_ram_code = 0;
+  stack_slow_count = 0;
+#endif
+#ifdef DRC_RAM_CONST
+  drc_sdram = sh2->p_sdram;
+  drc_dram = sh2->p_dram;
+#endif
+  tcache_ptr = tcache;
+  emith_flush();
+  sh2_drc_jit_write_begin();
+  sh2_generate_utils();
+  sh2_drc_jit_write_end();
+  host_instructions_updated(tcache, tcache_ptr, 1);
+  emith_update_cache();
+
+  i = tcache_ptr - tcache;
+  RING_INIT(&tcache_ring[0], tcache_ptr, tcache_sizes[0] - i);
+  for (i = 1; i < ARRAY_SIZE(tcache_ring); i++) {
+    RING_INIT(&tcache_ring[i], tcache_ring[i-1].base + tcache_ring[i-1].size,
+                tcache_sizes[i]);
+  }
+}
+
 void sh2_drc_mem_setup(SH2 *sh2)
 {
   // fill the DRC-only convenience pointers
   sh2->p_drcblk_da = Pico32xMem->drcblk_da[!!sh2->is_slave];
   sh2->p_drcblk_ram = drc_ram_blocks ? Pico32xMem->drcblk_ram : NULL;
+#ifdef DRC_RAM_CONST
+  if (block_tables[0] != NULL &&
+      (sh2->p_sdram != drc_sdram || sh2->p_dram != drc_dram)) {
+    sh2_drc_flush_all();
+    dr_make_helpers(sh2);
+  }
+#endif
 }
 
 int sh2_drc_init(SH2 *sh2)
@@ -6302,6 +7068,7 @@ int sh2_drc_init(SH2 *sh2)
     if (block_list_pool == NULL)
       goto fail;
     block_list_pool_count = 0;
+    block_list_left = BLOCK_LIST_MAX_COUNT;
     blist_free = NULL;
 
     memset(block_link_pool_counts, 0, sizeof(block_link_pool_counts));
@@ -6309,20 +7076,7 @@ int sh2_drc_init(SH2 *sh2)
 
     drc_cmn_init();
     rcache_init();
-
-    tcache_ptr = tcache;
-    sh2_drc_jit_write_begin();
-    sh2_generate_utils();
-    sh2_drc_jit_write_end();
-    host_instructions_updated(tcache, tcache_ptr, 1);
-    emith_update_cache();
-
-    i = tcache_ptr - tcache;
-    RING_INIT(&tcache_ring[0], tcache_ptr, tcache_sizes[0] - i);
-    for (i = 1; i < ARRAY_SIZE(tcache_ring); i++) {
-      RING_INIT(&tcache_ring[i], tcache_ring[i-1].base + tcache_ring[i-1].size,
-                  tcache_sizes[i]);
-    }
+    dr_make_helpers(sh2);
 
 #if (DRC_DEBUG & 4)
     for (i = 0; i < ARRAY_SIZE(block_tables); i++)
@@ -6381,7 +7135,10 @@ void sh2_drc_finish(SH2 *sh2)
   printf("max block list: %d\n", block_list_pool_count);
 #endif
 
-  sh2_drc_flush_all();
+  /* not if sh2_drc_init() ran out of memory: it empties tables that are
+     missing then */
+  if (block_list_pool != NULL)
+    sh2_drc_flush_all();
 
   for (i = 0; i < TCACHE_BUFFERS; i++) {
     if (block_tables[i] != NULL)
@@ -6429,10 +7186,12 @@ static void *dr_get_pc_base(u32 pc, SH2 *sh2)
   if (ret == (void *)-1)
     return ret;
 
-  return (char *)ret - (pc & ~mask);
+  dr_pc_start = pc & ~mask;
+  dr_pc_end = (pc | mask) + 1;
+  return (char *)ret - dr_pc_start;
 }
 
-u16 scan_block(u32 base_pc, int is_slave, u8 *op_flags, u32 *end_pc_out,
+u64 scan_block(u32 base_pc, int is_slave, u8 *op_flags, u32 *end_pc_out,
   u32 *base_literals_out, u32 *end_literals_out)
 {
   u16 *dr_pc_base;
@@ -6445,7 +7204,7 @@ u16 scan_block(u32 base_pc, int is_slave, u8 *op_flags, u32 *end_pc_out,
   int end_block = 0;
   int is_divop;
   int i, i_end, i_div = -1;
-  u32 crc = 0;
+  u64 crc = 0xcbf29ce484222325ull;
   // 2nd pass stuff
   int last_btarget; // loop detector
   enum { T_UNKNOWN, T_CLEAR, T_SET } t; // T propagation state
@@ -6470,7 +7229,7 @@ u16 scan_block(u32 base_pc, int is_slave, u8 *op_flags, u32 *end_pc_out,
       op_flags[i] |= OF_DELAY_OP;
       next_is_delay = 0;
     }
-    else if (end_block || i >= BLOCK_INSN_LIMIT - 2)
+    else if (end_block || i >= BLOCK_INSN_LIMIT - 2 || pc >= dr_pc_end)
       break;
     else if ((lowest_mova && lowest_mova <= pc) ||
               (lowest_literal && lowest_literal <= pc))
@@ -7009,6 +7768,8 @@ u16 scan_block(u32 base_pc, int is_slave, u8 *op_flags, u32 *end_pc_out,
       case 0x06: // MOV.L @Rm+,Rn       0110nnnnmmmm0110
         opd->dest = BITMASK2(GET_Rm(), GET_Rn());
         opd->source = BITMASK2(GET_Rm(), SHR_MEM);
+        if (GET_Rm() == GET_Rn()) // NJEMU: the same as MOV @Rm,Rn
+          op_flags[i] |= OF_POLL_INSN;
         break;
       case 0x00: // MOV.B @Rm,Rn        0110nnnnmmmm0000
       case 0x01: // MOV.W @Rm,Rn        0110nnnnmmmm0001
@@ -7186,7 +7947,8 @@ u16 scan_block(u32 base_pc, int is_slave, u8 *op_flags, u32 *end_pc_out,
             if (lowest_mova == 0 || opd->imm < lowest_mova)
               lowest_mova = opd->imm;
           }
-        }
+        } else // NJEMU: behind BT/S and BF/S it was taken from an old PC
+          opd->source = BITMASK1(SHR_PC);
         break;
       case 0x0800: // TST #imm,R0           11001000iiiiiiii
         opd->source = BITMASK1(SHR_R0);
@@ -7294,7 +8056,7 @@ end:
   i_div = -1; // index of current divide op
   for (i = 0, pc = base_pc; i < i_end; i++, pc += 2) {
     opd = &ops[i];
-    crc += FETCH_OP(pc);
+    CRC_ADD(crc, FETCH_OP(pc));
 
     // propagate T (TODO: DIV0U)
     if (op_flags[i] & OF_BTARGET)
@@ -7331,8 +8093,10 @@ end:
     // 2. nothing is in a delay slot (could only be DIV0)
     // 2. DIV0/n*(ROTCL+DIV1)/ROTCL:
     //     div.div1 > 0 && div.rotcl == div.div1+1 && div.rn =! div.ro
+    //     NJEMU: && div.rm != div.ro
     // 3. DIV0/n*DIV1/ROTCL:
     //     div.div1 > 0 && div.rotcl == 1 && div.ro == div.rn
+    //     NJEMU: && div.state, the ROTCL is the last one
     if (i_div >= 0) {
       if (op_flags[i] & OF_BTARGET) {   // condition 1
         ops[i_div].imm = 0;
@@ -7344,8 +8108,9 @@ end:
       is_divop = div->div1 + div->rotcl;
       if (op_flags[i] & OF_DELAY_OP)    // condition 2
         opd->imm = 0;
-      else if (! div->div1 || ! ((div->ro == div->rn && div->rotcl == 1) ||
-               (div->ro != div->rn && div->rotcl == div->div1+1)))
+      else if (! div->div1 || ! div->state ||
+               ! ((div->ro == div->rn && div->rotcl == 1) ||
+               (div->ro != div->rn && div->ro != div->rm && div->rotcl == div->div1+1)))
         opd->imm = 0;                   // condition 3+4
       else if (is_divop)
         i_div = i;
@@ -7356,7 +8121,8 @@ end:
       if (lowest_mova == 0 || opd->imm < lowest_mova)
         lowest_mova = opd->imm;
     if (opd->op == OP_LOAD_POOL) {
-      if (opd->imm >= base_pc && opd->imm < end_pc + MAX_LITERAL_OFFSET) {
+      if (opd->imm >= base_pc && opd->imm < end_pc + MAX_LITERAL_OFFSET &&
+          opd->imm + opd->size * 2 <= dr_pc_end) {
         if (end_literals < opd->imm + opd->size * 2)
           end_literals = opd->imm + opd->size * 2;
         if (lowest_literal == 0 || lowest_literal > opd->imm)
@@ -7364,7 +8130,8 @@ end:
         if (opd->size == 2) {
           // tweak for NFL: treat a 32bit literal as an address and check if it
           // points to the literal space. In that case handle it like MOVA.
-          tmp = FETCH32(opd->imm) & ~0x20000000; // MUST ignore wt bit here
+          tmp = dr_read_literal(dr_pc_base, opd->imm, 2, &sh2s[!!is_slave]);
+          tmp &= ~0x20000000; // MUST ignore wt bit here
           if (tmp >= end_pc && tmp < end_pc + MAX_LITERAL_OFFSET)
             if (lowest_mova == 0 || tmp < lowest_mova)
               lowest_mova = tmp;
@@ -7396,6 +8163,10 @@ end:
     else if (OP_ISBRAIND(opd->op))
       // BRAF, BSRF, JMP, JSR, register indirect. treat it as off-limits jump
       last_btarget = i+1;       // condition 3
+    else if (opd->op == OP_LDC && (opd->dest & BITMASK1(SHR_SR)))
+      // NJEMU: sh2_translate makes the insn behind it a branch target, where
+      // its loop analysis starts again: a loop around both would stay marked
+      last_btarget = i+1;       // condition 1
     else if (op_flags[i] & (OF_POLL_INSN|OF_DELAY_INSN))
       op ++;                    // condition 2
 #endif
@@ -7425,7 +8196,7 @@ end:
 
   if (lowest_literal && end_literals)
     for (pc = lowest_literal; pc < end_literals; pc += 2)
-      crc += FETCH_OP(pc);
+      CRC_ADD(crc, FETCH_OP(pc));
 
   *end_pc_out = end_pc;
   if (base_literals_out != NULL)
@@ -7433,9 +8204,6 @@ end:
   if (end_literals_out != NULL)
     *end_literals_out = (end_literals ? end_literals : end_pc);
 
-  // crc overflow handling, twice to collect all overflows
-  crc = (crc & 0xffff) + (crc >> 16);
-  crc = (crc & 0xffff) + (crc >> 16);
   return crc;
 }
 

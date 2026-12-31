@@ -9,6 +9,7 @@
 
 ******************************************************************************/
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "cps3/cps3_int.h"
@@ -20,6 +21,8 @@ typedef struct {
 	uint16_t regs[16];
 	uint32_t pos;
 	uint16_t frac;
+	uint16_t step;       /* mix_changes(): the step inv is for */
+	uint32_t inv;        /* samples per byte, 10.22 fixed point, rounded up */
 } cps3_voice_t;
 
 static struct {
@@ -131,6 +134,89 @@ static inline int16_t clip16(int32_t v)
 	return (int16_t)v;
 }
 
+/* While no sum can leave 16 bits, the mix is kept as its changes from one
+   sample to the next. They are few: a voice changes it only where it goes on
+   to its next byte, and most play a byte for 2 to 8 samples. A word holds the
+   left change << 16 plus the right one, both signed (a negative right one
+   borrows from the left). mix_sum() makes the samples of it. */
+typedef uint32_t __attribute__((may_alias)) mix_t;
+
+/* the most samples a voice plays in one run, see mix_changes() */
+#define MIX_RUN  1000
+
+typedef struct {
+	int32_t left, right; /* volumes, the left one * 256 */
+	uint32_t level;      /* what the voice added to the last sample */
+	int32_t lo, hi;      /* its lowest and highest byte so far, or 0 */
+} mix_voice_t;
+
+static inline void mix_byte(mix_voice_t *m, mix_t *d, int32_t s)
+{
+	uint32_t was = m->level;
+
+	m->level = ((uint32_t)(s * m->left) & 0xffff0000u) + (uint32_t)((s * m->right) >> 8);
+	*d += m->level - was;
+	m->lo = s < m->lo ? s : m->lo;
+	m->hi = s > m->hi ? s : m->hi;
+}
+
+/* the rest of a run of n samples, the first of which is mixed (at d[0]) and
+   has the position pf, 20.12 fixed point, among the bytes at r (aligned to 2);
+   the others follow it step apart */
+static void mix_changes(cps3_voice_t *v, mix_voice_t *voice, mix_t *d, int n, const int8_t *r, uint32_t pf, uint32_t step)
+{
+	mix_voice_t m = *voice;
+
+	if (step > 8 && step < 0x1000) {
+		/* Byte k from here starts at the first sample to reach it, that is
+		   at (0x1000 * k - f) / step rounded up, f being pf's fraction. In
+		   10.22 fixed point that is kept a little too high, but by less
+		   than 1 / step, so it never gets to the next sample (exact for
+		   all steps and fractions, and runs of up to MIX_RUN samples). */
+		const int8_t *p = r + (pf >> 12);
+		const int8_t *last = r + ((pf + (uint32_t)(n - 1) * step) >> 12);
+		uint32_t at, inv;
+
+		if (v->step != step) {
+			v->step = (uint16_t)step;
+			v->inv = (uint32_t)((((uint64_t)1 << 34) + step - 1) / step);
+		}
+		inv = v->inv;
+		at = (uint32_t)(((int64_t)((int32_t)step - 1 - (int32_t)(pf & 0xfff)) * (int32_t)inv) >> 12) + 2;
+		while (p != last) {
+			p++;
+			at += inv;
+			mix_byte(&m, d + (at >> 22), *(const int8_t *)((uintptr_t)p ^ 1));
+		}
+	} else {
+		while (--n) {
+			pf += step;
+			mix_byte(&m, ++d, r[(pf >> 12) ^ 1]);
+		}
+	}
+	*voice = m;
+}
+
+/* the samples, from their changes */
+static void mix_sum(mix_t *d, int samples)
+{
+	const mix_t *end = d + samples;
+	uint32_t sum = 0;
+
+	do {
+		sum += *d;
+		*d++ = sum + ((sum & 0x8000) << 1);
+	} while (d < end);
+}
+
+/* one byte into a sample, clipped. FBNeo routes regs[15] (left) to its second
+   output slot */
+static inline void mix_clipped(const mix_voice_t *m, int16_t *out, int32_t s)
+{
+	out[0] = clip16(out[0] + ((s * m->right) >> 8));
+	out[1] = clip16(out[1] + ((s * m->left) >> 16));
+}
+
 static void render(int16_t *buffer, int samples, int rate);
 
 void cps3_sound_render(int16_t *buffer, int samples, int rate)
@@ -149,14 +235,20 @@ static void render(int16_t *buffer, int samples, int rate)
 	const int8_t *base = (const int8_t *)cps3.user;   /* NULL when paged */
 	uint32_t user_size = cps3.user_size;
 	uint32_t delta;
-	int any_written = 0;
+	mix_t *changes = (mix_t *)buffer;
+	/* How far the sums so far stay below the limits of 16 bits at least.
+	   From the first voice on that might not fit, buffer has the samples and
+	   every sum is clipped (FBNeo clips after every voice): about one voice
+	   in 20. */
+	int32_t room_l = 32767, room_r = 32767;
+	int clipping = 0, audible = 0;
 	int i;
 
-	if (!user_size || rate <= 0 || samples <= 0) {
-		if (samples > 0)
-			memset(buffer, 0, (size_t)samples * 2 * sizeof(int16_t));
+	if (samples <= 0)
 		return;
-	}
+	memset(buffer, 0, (size_t)samples * 2 * sizeof(int16_t));
+	if (!user_size || rate <= 0)
+		return;
 
 	/* native rate -> output rate, 4.12 fixed point (integer math avoids
 	   soft-float double division on PSP every audio callback) */
@@ -170,12 +262,12 @@ static void render(int16_t *buffer, int samples, int rate)
 		cps3_voice_t *v = &chip.voice[i];
 		uint32_t start, end, loop, step, cur_addr, frac;
 		int32_t vol_l, vol_r;
-		int16_t *out = buffer;
 		/* the paged flash's current page: a voice reads about a byte a
 		   sample, so it stays on a 64 KB page for thousands of samples.
 		   A page the sound chip was given is never evicted. */
 		uint32_t cur_page = UINT32_MAX;
 		const int8_t *cur = NULL;
+		mix_voice_t m;
 		int silent, j;
 
 		if (!(chip.key & (1 << i)))
@@ -194,11 +286,25 @@ static void render(int16_t *buffer, int samples, int rate)
 		if (start < cps3_sound_addr_min) cps3_sound_addr_min = start;
 		if (end > cps3_sound_addr_max && end < user_size) cps3_sound_addr_max = end;
 
+		if (!silent) {
+			audible = 1;
+			/* a byte is -128 at most */
+			if (!clipping && ((abs(vol_l) + 1) >> 1 > room_l || (abs(vol_r) + 1) >> 1 > room_r)) {
+				mix_sum(changes, samples);
+				clipping = 1;
+			}
+		}
+		m.left = vol_l * 256;
+		m.right = vol_r;
+		m.level = 0;
+		m.lo = m.hi = 0;
+
 		j = 0;
 		while (j < samples) {
 			const int8_t *run;
-			uint32_t a, lo, len, safe_end;
+			uint32_t a, lo, len, safe_end, pf, last;
 			int32_t sample;
+			int n;
 
 			/* one sample with every check: the end and the loop, the end
 			   of the flash, another page */
@@ -227,59 +333,41 @@ static void render(int16_t *buffer, int samples, int rate)
 				}
 				sample = (!silent && cur) ? cur[a & CPS3_FLASH_PAGE_MASK] : 0;
 			}
-			frac += step;
 
-			if (!silent) {
-				/* FBNeo routes regs[15] to its second output slot */
-				if (!any_written) {
-					out[0] = (int16_t)((sample * vol_r) >> 8);
-					out[1] = (int16_t)((sample * vol_l) >> 8);
-				} else {
-					out[0] = clip16(out[0] + ((sample * vol_r) >> 8));
-					out[1] = clip16(out[1] + ((sample * vol_l) >> 8));
-				}
-			}
-			j++;
-			out += 2;
-
-			if (j >= samples)
-				break;
-
-			/* Fast path while the voice stays before end and inside a 64 KB
-			   chunk of resident memory (so relative offset + 12 frac bits
-			   always fits in one 32-bit fixed-point accumulator pf). */
 			if (silent) {
-				uint32_t next_addr = cur_addr + (frac >> 12);
-				uint32_t next_frac = frac & 0xfff;
 				uint32_t lim = end;
-				int count = samples - j;
+				uint64_t last_adv;
 
-				/* when paged, still step across page boundaries to keep
+				/* to the end at once, if the voice plays on until then. When
+				   paged, still step across page boundaries to keep
 				   cps3_flash_sound_page() prefetching identical */
 				if (!base && cur_page != UINT32_MAX) {
 					uint32_t pg_end = (cur_page + 1) << CPS3_FLASH_PAGE_SHIFT;
 					if (pg_end < lim)
 						lim = pg_end;
 				}
-				if (next_addr < lim) {
-					uint32_t rem_dist = lim - next_addr;
-					uint64_t last_adv = (uint64_t)next_frac + (uint64_t)(count - 1) * step;
-					if (last_adv < ((uint64_t)rem_dist << 12)) {
-						cur_addr = next_addr + (uint32_t)(last_adv >> 12);
-						frac = (uint32_t)(last_adv & 0xfff) + step;
-						j = samples;
-						out += count * 2;
-						break;
-					}
-				}
+				n = 1;
+				last_adv = (uint64_t)frac + (uint64_t)(samples - j - 1) * step;
+				if (cur_addr < lim && last_adv < ((uint64_t)(lim - cur_addr) << 12))
+					n = samples - j;
+				else
+					last_adv = frac;
+				j += n;
+				cur_addr += (uint32_t)(last_adv >> 12);
+				frac = (uint32_t)(last_adv & 0xfff) + step;
 				continue;
 			}
 
-			if (base) {
-				uint32_t next_addr = cur_addr + (frac >> 12);
-				if (next_addr >= user_size || next_addr >= end)
-					continue;
-				lo = next_addr & ~0xffffu;
+			if (clipping)
+				mix_clipped(&m, buffer + j * 2, sample);
+			else
+				mix_byte(&m, changes + j, sample);
+
+			/* The run: the samples that follow while the voice stays before
+			   its end and inside a 64 KB chunk of resident memory (so that
+			   positions in it fit 20.12 fixed point). */
+			if (base && a < user_size) {
+				lo = cur_addr & ~0xffffu;
 				run = base + lo;
 				len = user_size - lo < 0x10000u ? user_size - lo : 0x10000u;
 			} else if (cur) {
@@ -287,130 +375,55 @@ static void render(int16_t *buffer, int samples, int rate)
 				lo = cur_page << CPS3_FLASH_PAGE_SHIFT;
 				len = user_size - lo < CPS3_FLASH_PAGE_SIZE ? user_size - lo : CPS3_FLASH_PAGE_SIZE;
 			} else {
-				continue;
+				run = NULL;
+				lo = len = 0;
 			}
 			/* len & ~1u ensures (a ^ 1) stays inside [lo, lo + len) */
 			safe_end = lo + (len & ~1u);
 			if (end < safe_end)
 				safe_end = end;
+			if (cur_addr < lo || cur_addr >= safe_end) {
+				j++;
+				frac += step;
+				continue;
+			}
 
-			{
-				uint32_t next_addr = cur_addr + (frac >> 12);
-				uint32_t next_frac = frac & 0xfff;
+			n = samples - j < MIX_RUN ? samples - j : MIX_RUN;
+			pf = ((cur_addr - lo) << 12) | frac;
+			last = pf + (uint32_t)(n - 1) * step;
+			if (last >= (safe_end - lo) << 12) {
+				n = (int)((((safe_end - lo) << 12) - pf + step - 1) / step);
+				last = pf + (uint32_t)(n - 1) * step;
+			}
+			if (!clipping) {
+				mix_changes(v, &m, changes + j, n, run, pf, step);
+			} else {
+				int16_t *out = buffer + j * 2;
+				int k;
 
-				if (next_addr < lo || next_addr >= safe_end)
-					continue;
-				{
-					int count = samples - j;
-					uint32_t rem_dist = safe_end - next_addr;
-					uint64_t last_adv = (uint64_t)next_frac + (uint64_t)(count - 1) * step;
-					uint32_t pf = ((next_addr - lo) << 12) | next_frac;
-
-					if (last_adv < ((uint64_t)rem_dist << 12)) {
-						/* All remaining samples stay inside this resident page
-						   and before end. Specialize outside the loop for
-						   center/single-channel pan while keeping every inner
-						   sample loop 100% branchless for MIPS Allegrex. */
-						const int8_t *restrict r = run;
-						int16_t *restrict o = out;
-						int k;
-
-						if (!any_written) {
-							if (vol_l == vol_r) {
-								for (k = 0; k < count; k++, o += 2) {
-									int32_t v = (r[(pf >> 12) ^ 1] * vol_r) >> 8;
-									pf += step;
-									o[0] = (int16_t)v;
-									o[1] = (int16_t)v;
-								}
-							} else {
-								for (k = 0; k < count; k++, o += 2) {
-									int32_t s = r[(pf >> 12) ^ 1];
-									pf += step;
-									o[0] = (int16_t)((s * vol_r) >> 8);
-									o[1] = (int16_t)((s * vol_l) >> 8);
-								}
-							}
-						} else if (vol_l == vol_r) {
-							for (k = 0; k < count; k++, o += 2) {
-								int32_t v = (r[(pf >> 12) ^ 1] * vol_r) >> 8;
-								pf += step;
-								o[0] = clip16(o[0] + v);
-								o[1] = clip16(o[1] + v);
-							}
-						} else if (vol_l == 0) {
-							for (k = 0; k < count; k++, o += 2) {
-								int32_t v = (r[(pf >> 12) ^ 1] * vol_r) >> 8;
-								pf += step;
-								o[0] = clip16(o[0] + v);
-							}
-						} else if (vol_r == 0) {
-							for (k = 0; k < count; k++, o += 2) {
-								int32_t v = (r[(pf >> 12) ^ 1] * vol_l) >> 8;
-								pf += step;
-								o[1] = clip16(o[1] + v);
-							}
-						} else {
-							for (k = 0; k < count; k++, o += 2) {
-								int32_t s = r[(pf >> 12) ^ 1];
-								pf += step;
-								o[0] = clip16(o[0] + ((s * vol_r) >> 8));
-								o[1] = clip16(o[1] + ((s * vol_l) >> 8));
-							}
-						}
-						out = o;
-						{
-							uint32_t last_pf = pf - step;
-							cur_addr = lo + (last_pf >> 12);
-							frac = (last_pf & 0xfff) + step;
-						}
-						j = samples;
-						break;
-					} else {
-						/* Crosses end or page boundary mid-buffer */
-						uint32_t pf_limit = (safe_end - lo) << 12;
-						int ran = 0;
-
-						if (!any_written) {
-							while (j < samples && pf < pf_limit) {
-								int32_t s = run[(pf >> 12) ^ 1];
-								pf += step;
-								out[0] = (int16_t)((s * vol_r) >> 8);
-								out[1] = (int16_t)((s * vol_l) >> 8);
-								j++;
-								out += 2;
-								ran = 1;
-							}
-						} else {
-							while (j < samples && pf < pf_limit) {
-								int32_t s = run[(pf >> 12) ^ 1];
-								pf += step;
-								out[0] = clip16(out[0] + ((s * vol_r) >> 8));
-								out[1] = clip16(out[1] + ((s * vol_l) >> 8));
-								j++;
-								out += 2;
-								ran = 1;
-							}
-						}
-						if (ran) {
-							uint32_t last_pf = pf - step;
-							cur_addr = lo + (last_pf >> 12);
-							frac = (last_pf & 0xfff) + step;
-						}
-					}
+				for (k = 1; k < n; k++) {
+					pf += step;
+					out += 2;
+					mix_clipped(&m, out, run[(pf >> 12) ^ 1]);
 				}
 			}
+			j += n;
+			cur_addr = lo + (last >> 12);
+			frac = (last & 0xfff) + step;
 		}
 
-		if (!silent && !any_written && j > 0) {
+		if (!clipping) {
+			int32_t peak = m.hi > -m.lo ? m.hi : -m.lo;
+
 			if (j < samples)
-				memset(buffer + j * 2, 0, (size_t)(samples - j) * 2 * sizeof(int16_t));
-			any_written = 1;
+				changes[j] -= m.level;      /* it ended here */
+			room_l -= (peak * abs(vol_l) + 255) >> 8;
+			room_r -= (peak * abs(vol_r) + 255) >> 8;
 		}
 		v->pos = cur_addr - start;
 		v->frac = (uint16_t)frac;
 	}
 
-	if (!any_written)
-		memset(buffer, 0, (size_t)samples * 2 * sizeof(int16_t));
+	if (audible && !clipping)
+		mix_sum(changes, samples);
 }

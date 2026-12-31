@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "input_driver.h"
+#include "platform_driver.h"
 #include "ticker_driver.h"
 #include "video_driver.h"
 
@@ -116,6 +117,21 @@ uint32_t poll_gamepad_index(uint32_t controller)
 
 
 /*--------------------------------------------------------
+	Poll the Pad in a Menu
+--------------------------------------------------------*/
+
+/* A game's menus call this all the time: the PSP can only sleep once its
+   second processor has been given back, which the game does between frames. */
+static uint32_t poll_gamepad_menu(void)
+{
+	if (platform_driver->workerFrame)
+		platform_driver->workerFrame(platform_data);
+
+	return poll_gamepad();
+}
+
+
+/*--------------------------------------------------------
 	Update Pad Press Information
 --------------------------------------------------------*/
 
@@ -123,7 +139,7 @@ void pad_update(void)
 {
 	uint32_t data;
 
-	data = poll_gamepad();
+	data = poll_gamepad_menu();
 
 	if (data)
 	{
@@ -209,7 +225,7 @@ bool pad_pressed_any(void)
 
 void pad_wait_clear(void)
 {
-	while (poll_gamepad())
+	while (poll_gamepad_menu())
 	{
 		video_driver->waitVsync(video_data);
 		if (!Loop) break;
@@ -230,7 +246,7 @@ void pad_wait_press(int msec)
 
 	if (msec == PAD_WAIT_INFINITY)
 	{
-		while (!poll_gamepad())
+		while (!poll_gamepad_menu())
 		{
 			video_driver->waitVsync(video_data);
 			if (!Loop) break;
@@ -243,7 +259,7 @@ void pad_wait_press(int msec)
 		while (ticker_driver->currentUs(ticker_data) < target)
 		{
 			video_driver->waitVsync(video_data);
-			if (poll_gamepad()) break;
+			if (poll_gamepad_menu()) break;
 			if (!Loop) break;
 		}
 	}

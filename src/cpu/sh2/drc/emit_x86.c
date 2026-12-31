@@ -398,15 +398,15 @@ enum { xAX = 0, xCX, xDX, xBX, xSP, xBP, xSI, xDI,	// x86-64,i386 common
 	} \
 } while (0)
 
-#define emith_move_r_imm_s8_patchable(r, imm) do { \
+#define emith_move_r_imm_s16_patchable(r, imm) do { \
 	EMIT_REX_IF(0, 0, r); \
 	EMIT_OP(0xb8 + ((r)&7)); \
-	EMIT((s8)(imm), u32); \
+	EMIT((s16)(imm), u32); \
 } while (0)
-#define emith_move_r_imm_s8_patch(ptr, imm) do { \
+#define emith_move_r_imm_s16_patch(ptr, imm) do { \
 	u8 *ptr_ = ptr; \
 	while ((*ptr_ & 0xf8) != 0xb8) ptr_++; \
-	EMIT_PTR(ptr_ + 1, (s8)(imm), u32); \
+	EMIT_PTR(ptr_ + 1, (s16)(imm), u32); \
 } while (0)
 
 #define emith_arith_r_imm(op, r, imm) do { \

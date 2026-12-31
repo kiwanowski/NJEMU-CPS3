@@ -2,10 +2,12 @@
 
 #ifdef DRC_CMP
 #include "../compiler.h"
-#define BUSY_LOOP_HACKS 0
-#else
-#define BUSY_LOOP_HACKS 1
 #endif
+
+// NJEMU: off, as in FBNeo. They read the instruction itself instead of the next
+// one, as data. That matches only by chance, in code that is stored encrypted,
+// and is wrong there.
+#define BUSY_LOOP_HACKS 0
 
 // MAME types
 #ifndef INT8

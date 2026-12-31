@@ -13,7 +13,6 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <miniz.h>
 #include <sys/stat.h>
 #include "emucfg.h"
 #include "common/emulator_runtime.h"
@@ -41,6 +40,43 @@
 ******************************************************************************/
 
 /*--------------------------------------------------------
+	Check if path is the top of a device (e.g. "ms0:", "host0:")
+--------------------------------------------------------*/
+
+static int is_bare_device(const char *path)
+{
+	const char *colon = strchr(path, ':');
+	return (colon && *(colon + 1) == '\0');
+}
+
+
+/*--------------------------------------------------------
+	Open Directory
+--------------------------------------------------------*/
+
+/* The PSP's C library takes "ms0:" for a name in the program's folder: the top
+ * of the Memory Stick is "ms0:/". And its opendir() takes some of the
+ * firmware's errors for success. */
+static DIR *open_dir(const char *path)
+{
+	char top[PATH_MAX];
+	DIR *dp;
+
+	if (is_bare_device(path) && path_format(top, sizeof(top), "%s/", path))
+		path = top;
+
+	dp = opendir(path);
+	if (dp != NULL && dirfd(dp) < 0)
+	{
+		closedir(dp);
+		dp = NULL;
+	}
+
+	return dp;
+}
+
+
+/*--------------------------------------------------------
 	Find a file matching a pattern in a directory
 --------------------------------------------------------*/
 
@@ -51,7 +87,7 @@ char *find_file(char *pattern, char *path)
     struct dirent *entry;
     int i, found, len1, len2;
 
-    dir = opendir(path);
+    dir = open_dir(path);
     if (dir == NULL) {
         return NULL;
     }
@@ -93,7 +129,7 @@ void delete_files(const char *dirname, const char *pattern)
 
 	sprintf(path, "%s%s", launchDir, dirname);
 
-	dp = opendir(path);
+	dp = open_dir(path);
 	if (dp == NULL) return;
 
 	len1 = strlen(pattern);
@@ -153,7 +189,7 @@ void delete_files(const char *dirname, const char *pattern)
 	Global Variables
 ******************************************************************************/
 
-char startupDir[PATH_MAX];
+char startupDir[PATH_MAX];	/* saved in njemu.ini; "": none was chosen, roms/ */
 
 
 /******************************************************************************
@@ -196,7 +232,9 @@ static int load_game_metadata(void)
 
 	if (!path_format(path, sizeof(path), "%s%s", launchDir, game_metadata_filename()))
 		return 0;
+	files_begin();
 	error = game_metadata_load(&zip_metadata, path, game_metadata_current_core());
+	files_end();
 	if (error != GAME_METADATA_OK)
 	{
 		printf("game metadata: cannot load %s: %s\n", path,
@@ -264,19 +302,14 @@ not_found:
 ******************************************************************************/
 
 /*--------------------------------------------------------
-	Check if path is a device root (e.g. "ms0:/", "host0:/")
+	Check if path has a device (e.g. "ms0:", "host0:/...")
 --------------------------------------------------------*/
 
-static int is_device_root(const char *path)
+/* as the browser has it, without a "/" at the top */
+static int is_full_path(const char *path)
 {
-	const char *colon = strchr(path, ':');
-	return (colon && strcmp(colon, ":/") == 0);
-}
-
-static int is_bare_device(const char *path)
-{
-	const char *colon = strchr(path, ':');
-	return (colon && *(colon + 1) == '\0');
+	path += strcspn(path, ":/");
+	return (path[0] == ':' && (path[1] == '/' || path[1] == '\0'));
 }
 
 
@@ -309,7 +342,7 @@ static void checkDir(const char *name)
 	int found = 0;
 	char path[PATH_MAX];
 
-	dp = opendir(launchDir);
+	dp = open_dir(launchDir);
 
 	if (dp != NULL)
 	{
@@ -339,24 +372,31 @@ static void checkDir(const char *name)
 
 static void checkStartupDir(void)
 {
-	DIR *dp;
+	DIR *dp = NULL;
+	char *src, *dst;
 
+	files_begin();
 	checkDir("roms");
 	checkDir("config");
 //	checkDir("snap");
 	checkDir("nvram");
 
-	dp = opendir(startupDir);
+	/* it may have been written into njemu.ini by hand: the browser has no "//",
+	   and no "/" at the end */
+	for (src = dst = startupDir; *src; src++)
+		if (*src != '/' || (src[1] != '/' && src[1] != '\0'))
+			*dst++ = *src;
+	*dst = '\0';
+
+	/* one that is not there stays chosen: another Memory Stick may be in */
+	if (is_full_path(startupDir))
+		dp = open_dir(startupDir);
 	if (dp != NULL)
 	{
 		strcpy(curr_dir, startupDir);
 		closedir(dp);
 	}
-	else
-	{
-		strcpy(startupDir, launchDir);
-		strcat(startupDir, "roms");
-	}
+	files_end();
 }
 
 
@@ -408,18 +448,22 @@ static void getDir(const char *path)
 	DIR *dp;
 	struct dirent *entry;
 
+	files_begin();
+
+	/* not there yet if the memory stick was out when the last game ended */
+	if (zip_metadata.data == NULL)
+		load_game_metadata();
+
 	nfiles = 0;
 
-	if (!is_device_root(path))
-	{
-		strcpy(files[nfiles]->name, "..");
-		strcpy(files[nfiles]->title, "..");
-		files[nfiles]->type = FTYPE_UPPERDIR;
-		files[nfiles]->flag = 0;
-		nfiles++;
-	}
+	/* always, also at the top of a device: the list is never empty */
+	strcpy(files[nfiles]->name, "..");
+	strcpy(files[nfiles]->title, "..");
+	files[nfiles]->type = FTYPE_UPPERDIR;
+	files[nfiles]->flag = 0;
+	nfiles++;
 
-	dp = opendir(path);
+	dp = open_dir(path);
 
 	if (dp != NULL)
 	{
@@ -432,6 +476,11 @@ static void getDir(const char *path)
 				break;
 			}
 			if (entry->d_name[0] == '.')
+			{
+				continue;
+			}
+			/* no set has a name that does not fit; a folder's gets a "/" */
+			if (strlen(entry->d_name) > sizeof(files[nfiles]->name) - 2)
 			{
 				continue;
 			}
@@ -462,6 +511,7 @@ static void getDir(const char *path)
 
 		closedir(dp);
 	}
+	files_end();
 
 	for (i = 0; i < nfiles - 1; i++)
 	{
@@ -559,7 +609,15 @@ static void modify_display_path(char *path, char *org_path, int max_width)
 			strcat(path, dir[num_dir - 1]);
 			strcat(path, "/");
 
-		} while (uifont_get_string_width(path) > max_width);
+		} while (j > 0 && uifont_get_string_width(path) > max_width);
+
+		/* the last folder's name alone may be too wide: cut it */
+		i = strlen(path);
+		while (i > 0 && uifont_get_string_width(path) > max_width)
+		{
+			if ((path[--i] & 0xc0) != 0x80)		/* not within a UTF-8 letter */
+				strcpy(&path[i], "...");
+		}
 	}
 }
 
@@ -606,7 +664,6 @@ void file_browser(void)
 
 	strcpy(curr_dir, launchDir);
 	strcat(curr_dir, "roms");
-	strcpy(startupDir, curr_dir);
 	video_driver->beginFrame(video_data);
 	ui_fill_frame(UI_PAL_BG2);
 	video_driver->endFrame(video_data);
@@ -679,14 +736,10 @@ void file_browser(void)
 			Loop = LOOP_EXEC;
 
 			strcpy(game_dir, curr_dir);
-			strcpy(game_name, files[sel]->name);
-			*strchr(game_name, '.') = '\0';
-			i = 0;
-			while (game_name[i])
-			{
-				game_name[i] = tolower(game_name[i]);
-				i++;
-			}
+			/* (only a known set can be started: its name fits without ".zip") */
+			for (i = 0; files[sel]->name[i] != '.'; i++)
+				game_name[i] = tolower((unsigned char)files[sel]->name[i]);
+			game_name[i] = '\0';
 			free_game_metadata();
 
 			for (i = 0; i < MAX_ENTRY; i++)
@@ -703,9 +756,13 @@ void file_browser(void)
 				for (i = 0; i < MAX_ENTRY; i++)
 					files[i] = (struct file_entry *)malloc(sizeof(struct file_entry));
 
+				/* the switch may have been used while the game was
+				   saved: the PSP sleeps first */
+				files_begin();
 				load_game_metadata();
 				load_background(WP_FILER);
 				getDir(curr_dir);
+				files_end();
 				update = 1;
 			}
 			else break;
@@ -846,7 +903,14 @@ void file_browser(void)
 			switch (files[sel]->type)
 			{
 			case FTYPE_UPPERDIR:
-				if (!is_bare_device(curr_dir))
+				if (is_bare_device(curr_dir))
+				{
+					/* nothing is above it: read it again, the Memory Stick
+					   may have been changed */
+					getDir(curr_dir);
+					update = UI_FULL_REFRESH;
+				}
+				else
 				{
 					char old_dir[PATH_MAX];
 
@@ -918,7 +982,10 @@ void file_browser(void)
 			if (files[sel]->type == FTYPE_DIR)
 			{
 				if (messagebox(MB_SETSTARTUPDIR))
-					sprintf(startupDir, "%s/%s", curr_dir, files[sel]->name);
+				{
+					path_format(startupDir, sizeof(startupDir), "%s/%s", curr_dir, files[sel]->name);
+					save_settings();
+				}
 			}
 		}
 		else if (pad_pressed(PLATFORM_PAD_SELECT))

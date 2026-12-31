@@ -22,14 +22,14 @@
 	consumed are still in their buffers, since a buffer is drawn over only
 	after its strip was consumed. The ME is then left alone for the session.
 
-	Variant S posts cps3_split_work() instead: the ME draws and resolves
-	strips from the bottom while the main CPU does from the top, the two
+	Variant S posts cps3_split_work() instead: the ME draws bands of
+	lines from the bottom while the main CPU does from the top, the two
 	meeting through three counters (cps3_video.c, split_claim()), each in a
 	cache line of its own and reached uncached. The job reads the
 	emulator's memory through plain pointers, as MvC2's list build on the
 	ME does: everything the main CPU wrote is in memory once the job is
 	posted, and the ME empties its data cache before each job. Should the
-	ME stop answering, the main CPU draws the strips it had.
+	ME stop answering, the main CPU draws the bands it had.
 
 	Jobs (cps3_worker_t's job hooks: shares of character DMA lists) are
 	posted the same way, with CPS3_JOB_WORDS words the two sides talk
@@ -38,9 +38,10 @@
 	a time.
 
 	Mode 2 runs the same jobs on a thread of the main CPU's below the
-	emulation's (for PPSSPP, which has no ME): it runs while the main
-	thread waits, and in S the main thread waits 2 ms after posting so
-	that the thread takes some strips.
+	emulation's (to test without an ME, as in versions of PPSSPP that do
+	not emulate it): it runs while the main thread waits, and in S the
+	main thread waits 2 ms after posting so that the thread takes some
+	bands.
 
 ******************************************************************************/
 
@@ -258,7 +259,7 @@ static void worker_fail(void)
 		psp_me_hold();
 }
 
-static int me_split_begin(void *ctx, int strips, cps3_split_view_t *main)
+static int me_split_begin(void *ctx, int bands, cps3_split_view_t *main)
 {
 	(void)ctx;
 	if (!mode || failed || !psp_me_ours())
@@ -274,8 +275,8 @@ static int me_split_begin(void *ctx, int strips, cps3_split_view_t *main)
 		split_view = *main;
 	}
 	*main->top = 0;
-	*main->bottom = (uint32_t)strips;
-	*main->committed = (uint32_t)strips;
+	*main->bottom = (uint32_t)bands;
+	*main->committed = (uint32_t)bands;
 	/* posting writes the main CPU's data cache back: the frame, the
 	   sprite list and the view reach memory */
 	if (!psp_me_post(split_job, mode == 1 ? (void *)KSEG0(&split_view) : (void *)&split_view))

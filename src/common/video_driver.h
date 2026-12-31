@@ -252,6 +252,12 @@ typedef struct video_driver
 	void (*presentDirectTexture)(void *data, uint8_t textureIndex,
 		const RECT *src_rect, const RECT *dst_rect);
 
+	/* Optional: how many refreshes of the display have begun so far, each
+	 * with its vblank, and whether it is in one now, so that a flip still
+	 * shows the whole frame. Tells the pacing whether the refresh a frame
+	 * was due for has passed. */
+	uint32_t (*refreshCount)(void *data, bool *in_vblank);
+
 } video_driver_t;
 
 typedef struct video_backend_choice

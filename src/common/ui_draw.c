@@ -579,8 +579,10 @@ static void make_light_texture(struct font_t *font)
 
 static int internal_font_putc(struct font_t *font, int sx, int sy, int r, int g, int b)
 {
-	if (sx + font->pitch < 0 || sx >= ui_layout_get()->logical_width)
+	if (sx >= ui_layout_get()->logical_width)
 		return 0;
+	if (sx + font->pitch < 0)
+		return 1;	/* the letters after it may be on the screen */
 
 	make_font_texture(font, r, g, b);
 
@@ -602,8 +604,10 @@ static int internal_font_putc(struct font_t *font, int sx, int sy, int r, int g,
 
 static int internal_shadow_putc(struct font_t *font, int sx, int sy)
 {
-	if (sx + font->pitch < 0 || sx >= ui_layout_get()->logical_width)
+	if (sx >= ui_layout_get()->logical_width)
 		return 0;
+	if (sx + font->pitch < 0)
+		return 1;	/* the letters after it may be on the screen */
 
 	make_shadow_texture(font);
 
@@ -774,6 +778,9 @@ void uifont_print_center(int sy, int r, int g, int b, const char *s)
 	int width = uifont_get_string_width(s);
 	int sx = (ui_layout_get()->logical_width - width) / 2;
 
+	if (sx < 0)
+		sx = 0;		/* too wide: what matters is at its beginning */
+
 	uifont_print(sx, sy, r, g, b, s);
 }
 
@@ -797,6 +804,9 @@ void uifont_print_shadow_center(int sy, int r, int g, int b, const char *s)
 {
 	int width = uifont_get_string_width(s);
 	int sx = (ui_layout_get()->logical_width - width) / 2;
+
+	if (sx < 0)
+		sx = 0;
 
 	uifont_print_shadow(sx, sy, r, g, b, s);
 }
@@ -1065,7 +1075,7 @@ void small_font_printf(int x, int y, const char *text, ...)
 	va_list arg;
 
 	va_start(arg, text);
-	vsprintf(buf, text, arg);
+	vsnprintf(buf, sizeof(buf), text, arg);
 	va_end(arg);
 
 	small_font_print(x << 3, y << 3, buf, 1);
@@ -1113,7 +1123,7 @@ void debug_font_printf(void *frame, int x, int y, const char *text, ...)
 	va_list arg;
 
 	va_start(arg, text);
-	vsprintf(buf, text, arg);
+	vsnprintf(buf, sizeof(buf), text, arg);
 	va_end(arg);
 
 	debug_font_print(frame, x << 3, y << 3, buf, 1);

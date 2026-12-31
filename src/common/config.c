@@ -32,35 +32,45 @@
 #include <stdlib.h>
 #include "cps3/cps3drv.h"
 
-#define LINEBUF_SIZE	256
+#define LINEBUF_SIZE	512
 
-/* Write formatted string to a file descriptor */
-static void fd_printf(int fd, const char *fmt, ...)
+#define INIFILE_SIZE	8192
+
+static char *inifile_text;	/* the file, while it is put together */
+static int inifile_bytes;	/* so far */
+static int inifile_failed;	/* a line did not fit */
+
+/* Add a formatted string to the file: a line that fd_readline() can read again */
+static void ini_printf(const char *fmt, ...)
 {
-	char buf[512];
+	const int space = INIFILE_SIZE - inifile_bytes;
 	va_list args;
 	int n;
 	va_start(args, fmt);
-	n = vsnprintf(buf, sizeof(buf), fmt, args);
+	n = vsnprintf(inifile_text + inifile_bytes, (size_t)space, fmt, args);
 	va_end(args);
-	if (n > 0) {
-		ssize_t written = write(fd, buf, (size_t)n);
-		(void)written;
-	}
+	if (n < 0 || n >= space || n >= LINEBUF_SIZE)
+		inifile_failed = 1;
+	else
+		inifile_bytes += n;
 }
 
-/* Read one line from fd into buf (up to size-1 chars); returns bytes read or 0 on EOF */
+/* Read one line from fd into buf (up to size-1 chars); returns bytes read, or 0 on EOF
+   and if the line cannot be read to its end: half a number is another number, and with
+   another INIFileVersion all scores and settings are deleted */
 static ssize_t fd_readline(int fd, char *buf, size_t size)
 {
 	size_t i = 0;
+	ssize_t n = 0;
 	char c;
 	while (i < size - 1) {
-		if (read(fd, &c, 1) <= 0) break;
+		n = read(fd, &c, 1);
+		if (n <= 0) break;
 		buf[i++] = c;
 		if (c == '\n') break;
 	}
 	buf[i] = '\0';
-	return (ssize_t)i;
+	return n < 0 ? 0 : (ssize_t)i;
 }
 
 
@@ -141,6 +151,10 @@ static cfg_type default_options[] =
 
 static cfg2_type default_options2[] =
 {
+#ifdef GUI
+	{ CFG_NONE,	"[Directory Settings]", NULL, 0},
+	{ CFG_STR,	"StartupDir",	startupDir,	PATH_MAX},
+#endif
 	{ CFG_NONE, NULL, NULL, 0}
 };
 
@@ -355,6 +369,7 @@ static int load_inifile(const char *path, cfg_type *cfg, cfg2_type *cfg2)
 {
 	int fd;
 
+	files_begin();
 	fd = open(path, O_RDONLY);
 	if (fd >= 0)
 	{
@@ -455,9 +470,11 @@ static int load_inifile(const char *path, cfg_type *cfg, cfg2_type *cfg2)
 		}
 
 		close(fd);
+		files_end();
 
 		return 1;
 	}
+	files_end();
 
 	return 0;
 }
@@ -467,18 +484,50 @@ static int load_inifile(const char *path, cfg_type *cfg, cfg2_type *cfg2)
 	.iniファイルに設定を保存
 ------------------------------------------------------*/
 
-static int save_inifile(const char *path, cfg_type *cfg, cfg2_type *cfg2)
+/* Written in one piece, only if something has changed, and without emptying the file first:
+   if the Memory Stick is pulled out or the program is ended just then, the older settings are
+   still there. What the older text has more becomes empty lines. */
+static int write_inifile(const char *path)
 {
-	int fd;
+	char *old = inifile_text + INIFILE_SIZE;
+	int fd, bytes, ok, known = 0;
 
-	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	fd = open(path, O_RDONLY);
 	if (fd >= 0)
 	{
-		int i;
+		bytes = (int)lseek(fd, 0, SEEK_END);
+		known = bytes >= 0 && bytes <= INIFILE_SIZE && lseek(fd, 0, SEEK_SET) == 0 &&
+			read(fd, old, (size_t)bytes) == bytes;
+		close(fd);
+		if (known)
+		{
+			while (inifile_bytes < bytes)
+				inifile_text[inifile_bytes++] = '\n';
+			if (inifile_bytes == bytes && !memcmp(inifile_text, old, (size_t)bytes))
+				return 1;
+		}
+	}
+	/* (one that cannot be read, or is too long to be one of ours, is replaced) */
+	fd = open(path, O_WRONLY | O_CREAT | (known ? 0 : O_TRUNC), 0644);
+	if (fd < 0)
+		return 0;
+	ok = write(fd, inifile_text, (size_t)inifile_bytes) == inifile_bytes;
+	return close(fd) >= 0 && ok;
+}
 
-		fd_printf(fd, ";-------------------------------------------\r\n");
-		fd_printf(fd, "; " APPNAME_STR " " VERSION_STR "\r\n");
-		fd_printf(fd, ";-------------------------------------------\r\n");
+/* 0: the settings are not in the file */
+static int save_inifile(const char *path, cfg_type *cfg, cfg2_type *cfg2)
+{
+	int i, ok = 0;
+
+	inifile_text = malloc(2 * INIFILE_SIZE);
+	if (inifile_text)
+	{
+		inifile_failed = 0;
+		inifile_bytes = 0;
+		ini_printf(";-------------------------------------------\r\n");
+		ini_printf("; " APPNAME_STR " " VERSION_STR "\r\n");
+		ini_printf(";-------------------------------------------\r\n");
 
 		for (i = 0; cfg[i].name; i++)
 		{
@@ -488,12 +537,12 @@ static int save_inifile(const char *path, cfg_type *cfg, cfg2_type *cfg2)
 
 			switch (cfg[i].type)
 			{
-			case CFG_NONE: if (cfg[i].name) fd_printf(fd, "\r\n%s\r\n", cfg[i].name); break;
-			case CFG_INT:   fd_printf(fd, "%s = %s\r\n", cfg[i].name, set_config_int(*cfg[i].value, cfg[i].max)); break;
-			case CFG_SIGNED_INT: fd_printf(fd, "%s = %s\r\n", cfg[i].name, set_config_signed_int(*cfg[i].value, cfg[i].max)); break;
-			case CFG_BOOL:  fd_printf(fd, "%s = %s\r\n", cfg[i].name, set_config_bool(*cfg[i].value)); break;
-			case CFG_VSYNC: fd_printf(fd, "%s = %s\r\n", cfg[i].name, set_config_vsync(*cfg[i].value)); break;
-			case CFG_PAD:   fd_printf(fd, "%s = %s\r\n", cfg[i].name, set_config_pad(*cfg[i].value)); break;
+			case CFG_NONE: if (cfg[i].name) ini_printf("\r\n%s\r\n", cfg[i].name); break;
+			case CFG_INT:   ini_printf("%s = %s\r\n", cfg[i].name, set_config_int(*cfg[i].value, cfg[i].max)); break;
+			case CFG_SIGNED_INT: ini_printf("%s = %s\r\n", cfg[i].name, set_config_signed_int(*cfg[i].value, cfg[i].max)); break;
+			case CFG_BOOL:  ini_printf("%s = %s\r\n", cfg[i].name, set_config_bool(*cfg[i].value)); break;
+			case CFG_VSYNC: ini_printf("%s = %s\r\n", cfg[i].name, set_config_vsync(*cfg[i].value)); break;
+			case CFG_PAD:   ini_printf("%s = %s\r\n", cfg[i].name, set_config_pad(*cfg[i].value)); break;
 			}
 		}
 
@@ -503,18 +552,20 @@ static int save_inifile(const char *path, cfg_type *cfg, cfg2_type *cfg2)
 			{
 				switch (cfg2[i].type)
 				{
-				case CFG_NONE: if (cfg2[i].name) fd_printf(fd, "\r\n%s\r\n", cfg2[i].name); break;
-				case CFG_STR:  fd_printf(fd, "%s = \"%s\"\r\n", cfg2[i].name, cfg2[i].value); break;
+				case CFG_NONE: if (cfg2[i].name) ini_printf("\r\n%s\r\n", cfg2[i].name); break;
+				case CFG_STR:  ini_printf("%s = \"%s\"\r\n", cfg2[i].name, cfg2[i].value); break;
 				}
 			}
 		}
 
-		close(fd);
-
-		return 1;
+		files_begin();
+		ok = write_inifile(path) && !inifile_failed;
+		files_end();
+		free(inifile_text);
+		inifile_text = NULL;
 	}
 
-	return 0;
+	return ok;
 }
 
 
@@ -552,7 +603,11 @@ void load_settings(void)
 			if (default_options[i].value)
 				*default_options[i].value = default_options[i].def;
 		}
-
+		for (i = 0; default_options2[i].name; i++)
+		{
+			if (default_options2[i].value)
+				*default_options2[i].value = '\0';
+		}
 
 		if (!path_format(inipath, sizeof(inipath), "%s%s", launchDir, inifile_name)) return;
 		remove(inipath);
@@ -622,14 +677,14 @@ void load_gamecfg(const char *name)
 	ゲームの設定を保存する
 ------------------------------------------------------*/
 
-void save_gamecfg(const char *name)
+int save_gamecfg(const char *name)
 {
 	char path[PATH_MAX];
 	cfg_type *gamecfg;
 
 	/* Never persist the test overrides as the game's settings. */
-	if (emu_test_fast()) return;
-	if (!path_format(path, sizeof(path), "%sconfig/%s.ini", launchDir, name)) return;
+	if (emu_test_fast()) return 1;
+	if (!path_format(path, sizeof(path), "%sconfig/%s.ini", launchDir, name)) return 0;
 
 #define INCLUDE_SETUP_CONFIG_STRUCT
 
@@ -637,5 +692,5 @@ void save_gamecfg(const char *name)
 
 #undef INCLUDE_SETUP_CONFIG_STRUCT
 
-	save_inifile(path, gamecfg, NULL);
+	return save_inifile(path, gamecfg, NULL);
 }

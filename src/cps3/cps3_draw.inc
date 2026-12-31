@@ -8,40 +8,89 @@
 
 ******************************************************************************/
 
+/* Lines sub..sub+rows-1 of a 1:1 tile, at most a strip of them, as the
+   screen shows it: 'cls' has the top line's class first and 'tile' carries
+   the flips (1: x, 2: y) under the character RAM offset. */
+static inline void DRAW(draw_tile_rows)(DRAW_PIXEL *dst, uint32_t tile, uint32_t pal,
+	uint32_t cls, int sub, int rows, int pitch)
+{
+	uint32_t mask = (1u << (2 * rows)) - 1;
+	uint32_t ctrl = ((uint32_t)rows << 2) | (tile & 3);
+	const uint8_t *row = cps3.cram + (tile & ~0xffu) +
+		(((tile & 2) ? 15 - sub : sub) << 4);
+
+	cls = (cls >> (2 * sub)) & mask;
+	if (cls == (ROW_ALL_OPAQUE & mask))
+		DRAW(draw_rows16_opaque)(dst, row, pal, ctrl, pitch);
+	else if (cls != (ROW_ALL_BLANK & mask))
+		DRAW(draw_rows16_mixed)(dst, row, pal, ctrl, pitch, cls);
+}
+
 /* fast path for 1:1 unclipped sprites (TRANSPARENCY_PEN_INDEX, w=16, h=16,
    horizontally inside 0..gfx_max_x), pre-classified in emit_tile() */
-static CPS3_STRIP_CODE void DRAW(draw_tile_1x1)(const draw_target_t *target,
+static DRAW_CODE void DRAW(draw_tile_1x1)(const draw_target_t *target,
 	const draw_cmd_t *c)
 {
 	int sy = c->sy;
 	int y0 = sy > target->y0 ? sy : target->y0;
 	int y1 = sy + 15 < target->y1 ? sy + 15 : target->y1;
-	DRAW_PIXEL *dest = DEST_ROW(y0) + c->sx;
-	const uint8_t *tile = cps3.cram + ((uint32_t)c->code << 8);
-	uint32_t cls = c->u.fast.cls;
-	uint32_t palv = c->u.fast.palv;
-	int flipx = c->flags & CMD_FLAG_FLIPX;
-	int flipy = c->flags & CMD_FLAG_FLIPY;
-	int y;
 
-	if (cls == ROW_ALL_OPAQUE) {
-		int tr = flipy ? 15 - (y0 - sy) : (y0 - sy);
-		uint32_t ctrl = ((uint32_t)(y1 - y0 + 1) << 2) |
-			(flipy ? 2u : 0u) | (flipx ? 1u : 0u);
-		DRAW(draw_rows16_opaque)(dest, tile + (tr << 4), palv, ctrl, target->pitch);
-	} else {
-		for (y = y0; y <= y1; y++, dest += target->pitch) {
-			int tr = flipy ? 15 - (y - sy) : (y - sy);
-			uint32_t rc = (cls >> (2 * tr)) & 3;
-			if (rc == ROW_OPAQUE)
-				DRAW(draw_row16_opaque)(dest, tile + (tr << 4), palv, flipx);
-			else if (rc == ROW_MIXED)
-				DRAW(draw_row16_mixed)(dest, tile + (tr << 4), palv, flipx);
+	DRAW(draw_tile_rows)(DEST_ROW(y0) + c->sx,
+		((uint32_t)c->code << 8) | (c->flags & (CMD_FLAG_FLIPX | CMD_FLAG_FLIPY)),
+		c->u.fast.palv, c->u.fast.cls, y0 - sy, y1 - y0 + 1, target->pitch);
+}
+
+/* a strip's lines of a row of tilemap tiles (strip_plan()) */
+static DRAW_CODE void DRAW(draw_map_part)(const draw_target_t *target, const map_part_t *g)
+{
+	const map_row_t *m = g->row;
+	uint32_t columns = g->columns, opaque = g->opaque;
+	uint32_t ctrl = (uint32_t)g->rows << 2, sub = g->sub;
+	/* the first of the lines in a tile, and in one flipped vertically */
+	const uint8_t *top = cps3.cram + (sub << 4), *top_flipped = cps3.cram + ((15 - sub) << 4);
+	int col = g->col, xoff = g->xoff, pitch = target->pitch;
+	DRAW_PIXEL *line = DEST_ROW(g->y) - xoff;
+
+#if DRAW_RGB
+	/* the framebuffer has no margins: clip the tiles across its edges */
+	if (xoff) {
+		uint32_t edges = columns & (0x80000000u | (0x80000000u >> (gfx_width >> 4)));
+
+		columns &= ~edges;
+		opaque &= ~edges;
+		while (edges) {
+			int x = __builtin_clz(edges), c = (col + x) & 63;
+			uint32_t tile = m->at[c].tile;
+
+			edges &= ~(0x80000000u >> x);
+			rgb_map_edge(line + xoff, pitch, (x << 4) - xoff,
+				cps3.cram + (tile & ~0xffu), m->at[c].pal,
+				(int)(tile & 1), (int)(tile & 2), (int)sub, (int)g->rows);
 		}
+	}
+#endif
+	columns &= ~opaque;
+	while (opaque) {
+		int x = __builtin_clz(opaque), c = (col + x) & 63;
+		uint32_t tile = m->at[c].tile;
+
+		opaque &= ~(0x80000000u >> x);
+		DRAW(draw_rows16_opaque)(line + (x << 4),
+			((tile & 2) ? top_flipped : top) + (tile & ~0xffu),
+			m->at[c].pal, ctrl | (tile & 3), pitch);
+	}
+	while (columns) {
+		int x = __builtin_clz(columns), c = (col + x) & 63;
+		uint32_t tile = m->at[c].tile;
+
+		columns &= ~(0x80000000u >> x);
+		DRAW(draw_rows16_mixed)(line + (x << 4),
+			((tile & 2) ? top_flipped : top) + (tile & ~0xffu),
+			m->at[c].pal, ctrl | (tile & 3), pitch, m->cls[c] >> (2 * sub));
 	}
 }
 
-static CPS3_STRIP_CODE void DRAW(drawgfx_zoom)(const draw_target_t *target,
+static DRAW_CODE void DRAW(drawgfx_zoom)(const draw_target_t *target,
 	uint32_t code, uint32_t pal, int flipx, int flipy,
 	int sx, int sy, int scalex, int scaley, int alpha, int transparency)
 {
@@ -364,7 +413,7 @@ static CPS3_NOINLINE void DRAW(draw_tilemap_linescroll)(const draw_target_t *tar
    sprite list's tilemap entries request them. Every line and every tile
    column is written at most once, so drawing tile by tile instead of line
    by line gives the same result while decoding each tile once per block. */
-static CPS3_STRIP_CODE void DRAW(draw_tilemap)(const draw_target_t *target,
+static CPS3_NOINLINE void DRAW(draw_tilemap)(const draw_target_t *target,
 	int first, int count, const uint16_t *vregs, int tilemapnum)
 {
 	uint32_t regs0 = cps3_vreg32(vregs, 8 + tilemapnum * 4 + 0);
@@ -482,72 +531,88 @@ static CPS3_STRIP_CODE void DRAW(draw_tilemap)(const draw_target_t *target,
 }
 
 /* the text layer's cells (text_record()) over the lines target->y0..target->y1,
-   drawn after everything else as drawgfx_ss() draws them: rows of 8 4-bit
-   pixels in logical bytes 1, 3, 5 and 7, low nibble first, pen 0 clear.
-   Kept out of line to limit the size of the strip loop on PSP. */
-static CPS3_NOINLINE void DRAW(draw_text)(const draw_target_t *target)
+   which lie in one row of cells, drawn after everything else as
+   drawgfx_ss() draws them: pen 0 is clear. Kept out of line to limit the
+   size of the strip loop on PSP. */
+static DRAW_NOINLINE void DRAW(draw_text)(const draw_target_t *target)
 {
-	int r, r1 = target->y1 >> 3;
+	int first = target->y0 & 7, lines = target->y1 - target->y0 + 1, pitch = target->pitch;
+	const text_cell_t *c = &text_cells[text_row_start[target->y0 >> 3]];
+	const text_cell_t *end = &text_cells[text_row_start[(target->y0 >> 3) + 1]];
+	DRAW_PIXEL *line = DEST_ROW(target->y0);
+	const uint8_t *ss = cps3.ss;
 
-	for (r = target->y0 >> 3; r <= r1; r++) {
-		int l0 = r * 8 > target->y0 ? r * 8 : target->y0;
-		int l1 = r * 8 + 7 < target->y1 ? r * 8 + 7 : target->y1;
-		uint32_t k;
-
-		for (k = text_row_start[r]; k < text_row_start[r + 1]; k++) {
-			const text_cell_t *c = &text_cells[k];
-			const uint8_t *src = cps3.ss + (uint32_t)c->code * 64;
-			uint32_t base = (uint32_t)c->pal << 4;
-			int l;
-
-			for (l = l0; l <= l1; l++) {
-				int i = (c->flip & 2) ? 7 - (l - r * 8) : l - r * 8;
-				const uint8_t *row = src + i * 8;
-				DRAW_PIXEL *dst = DEST_ROW(l) + c->x;
-				uint8_t px[8];
-				int b;
-#if CPU_IS_LE
-				uint32_t w0 = ((const uint32_t *)row)[0];
-				uint32_t w1 = ((const uint32_t *)row)[1];
-				uint8_t b0, b1, b2, b3;
-
-				if (!((w0 | w1) & 0x00ff00ffu))
-					continue;
-				b0 = (uint8_t)w0; b1 = (uint8_t)(w0 >> 16);
-				b2 = (uint8_t)w1; b3 = (uint8_t)(w1 >> 16);
+/* pixel x from pen n of text_pens() */
+#if DRAW_RGB
+#define TEXT_PIXEL(n, x) do { \
+		uint32_t pen_ = (pens >> (4 * (n))) & 15; \
+		if (pen_) { \
+			p = rgb_text_addr(p, pen_); \
+			dst[x] = *(const uint16_t *)p; \
+		} \
+	} while (0)
 #else
-				uint8_t b0 = row[MEM_BE2(1)], b1 = row[MEM_BE2(3)];
-				uint8_t b2 = row[MEM_BE2(5)], b3 = row[MEM_BE2(7)];
-
-				if (!(b0 | b1 | b2 | b3))
-					continue;
+#define TEXT_PIXEL(n, x) do { \
+		uint32_t pen_ = (pens >> (4 * (n))) & 15; \
+		if (pen_) dst[x] = p | pen_; \
+	} while (0)
 #endif
-				px[0] = b0 & 0xf; px[1] = b0 >> 4;
-				px[2] = b1 & 0xf; px[3] = b1 >> 4;
-				px[4] = b2 & 0xf; px[5] = b2 >> 4;
-				px[6] = b3 & 0xf; px[7] = b3 >> 4;
-				if (c->flip & 1) {
-					for (b = 0; b < 8; b++)
-						if (px[b]) dst[7 - b] = DRAW_PEN(base | px[b]);
+	for (; c < end; c++) {
+		uint32_t flip = c->flip;
+		const uint8_t *row = ss + (uint32_t)c->code * 64 + ((flip & 2) ? 7 - first : first) * 8;
+		int step = (flip & 2) ? -8 : 8, n = lines;
+		DRAW_PIXEL *dst = line + c->x;
+#if DRAW_RGB
+		uintptr_t p = (uintptr_t)(cps3.pal_conv + ((uint32_t)c->pal << 4));
+#else
+		uint32_t p = (uint32_t)c->pal << 4;
+#endif
+
+		do {
+			uint32_t pens = text_pens(row);
+
+			row += step;
+			if (pens) {
+				if (flip & 1) {
+					TEXT_PIXEL(0, 7); TEXT_PIXEL(1, 6); TEXT_PIXEL(2, 3); TEXT_PIXEL(3, 2);
+					TEXT_PIXEL(4, 5); TEXT_PIXEL(5, 4); TEXT_PIXEL(6, 1); TEXT_PIXEL(7, 0);
 				} else {
-					for (b = 0; b < 8; b++)
-						if (px[b]) dst[b] = DRAW_PEN(base | px[b]);
+					TEXT_PIXEL(0, 0); TEXT_PIXEL(1, 1); TEXT_PIXEL(2, 4); TEXT_PIXEL(3, 5);
+					TEXT_PIXEL(4, 2); TEXT_PIXEL(5, 3); TEXT_PIXEL(6, 6); TEXT_PIXEL(7, 7);
 				}
 			}
-		}
+			dst += pitch;
+		} while (--n);
 	}
+#undef TEXT_PIXEL
 }
 
-/* Only the main CPU passes a timer. The worker never calls the clock
-   or updates the profiling counters. */
-static CPS3_STRIP_CODE void DRAW(draw_strip)(const draw_target_t *target, int s, uint64_t *tm)
+static DRAW_NOINLINE void DRAW(draw_tile_zoom)(const draw_target_t *target, const draw_cmd_t *c)
+{
+	DRAW(drawgfx_zoom)(target, c->code, c->pal,
+		c->flags & CMD_FLAG_FLIPX, c->flags & CMD_FLAG_FLIPY,
+		c->sx, c->sy, c->u.zoom.scalex, c->u.zoom.scaley,
+		(c->flags & CMD_FLAG_ALPHA6) ? 6 : 8,
+		(c->flags & CMD_FLAG_BLEND) ? TRANSPARENCY_PEN_INDEX_BLEND : TRANSPARENCY_PEN_INDEX);
+}
+
+/* The commands of a strip or band, all of them in list order: zoomed
+   frames, and those too full for strip_plan(). Only the main CPU passes a
+   timer. The worker never calls the clock or updates the profiling
+   counters. */
+static CPS3_NOINLINE void DRAW(draw_strip)(const draw_target_t *target, uint64_t *tm)
 {
 	const uint16_t *items = bucket_items;
 	const draw_cmd_t *cmd_base = cmds;
-	uint32_t k, k_end = bucket_start[s + 1];
+	int band = target->y0 >> BAND_SHIFT;
+	int s0 = target->y0 >> strip_shift, s1 = target->y1 >> strip_shift;
+	uint32_t k, k_end = bucket_start[band + 1];
 
-	for (k = bucket_start[s]; k < k_end; k++) {
+	for (k = bucket_start[band]; k < k_end; k++) {
 		const draw_cmd_t *c = &cmd_base[items[k]];
+
+		if (c->s0 > s1 || c->s1 < s0)
+			continue;
 		if (c->kind == CMD_TILE_1X1) {
 			DRAW(draw_tile_1x1)(target, c);
 		} else if (c->kind == CMD_TILEMAP) {
@@ -556,15 +621,36 @@ static CPS3_STRIP_CODE void DRAW(draw_strip)(const draw_target_t *target, int s,
 			if (tm && cps3_profile_clock)
 				*tm += cps3_profile_clock() - u0;
 		} else {
-			DRAW(drawgfx_zoom)(target, c->code, c->pal,
-				c->flags & CMD_FLAG_FLIPX, c->flags & CMD_FLAG_FLIPY,
-				c->sx, c->sy, c->u.zoom.scalex, c->u.zoom.scaley,
-				(c->flags & CMD_FLAG_ALPHA6) ? 6 : 8,
-				(c->flags & CMD_FLAG_BLEND) ? TRANSPARENCY_PEN_INDEX_BLEND : TRANSPARENCY_PEN_INDEX);
+			DRAW(draw_tile_zoom)(target, c);
 		}
 	}
+}
+
+/* the 'n' draws strip_plan() left, from the back to the front */
+static DRAW_CODE void DRAW(draw_plan)(const draw_target_t *target, const strip_state_t *st,
+	int n, uint64_t *tm)
+{
+	while (n-- > 0) {
+		uintptr_t item = st->plan[n];
+
+		if (item & 1) {
+			uint64_t u0 = tm && cps3_profile_clock ? cps3_profile_clock() : 0;
+			DRAW(draw_map_part)(target, (const map_part_t *)(item - 1));
+			if (tm && cps3_profile_clock)
+				*tm += cps3_profile_clock() - u0;
+		} else if (((const draw_cmd_t *)item)->kind == CMD_TILE_1X1) {
+			DRAW(draw_tile_1x1)(target, (const draw_cmd_t *)item);
+		} else {
+			DRAW(draw_tile_zoom)(target, (const draw_cmd_t *)item);
+		}
+	}
+}
+
+/* the strip's part of the text layer, over everything else */
+static inline void DRAW(draw_strip_text)(const draw_target_t *target, uint64_t *tm)
+{
 	if (text_in_strips &&
-	    text_row_start[target->y0 >> 3] != text_row_start[(target->y1 >> 3) + 1]) {
+	    text_row_start[target->y0 >> 3] != text_row_start[(target->y0 >> 3) + 1]) {
 		uint64_t u0 = tm && cps3_profile_clock ? cps3_profile_clock() : 0;
 		DRAW(draw_text)(target);
 		if (tm && cps3_profile_clock)

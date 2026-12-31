@@ -59,7 +59,6 @@ static int menu_reset(void)
 		video_driver->endFrame(video_data);
 		video_driver->flipScreen(video_data, 1);
 		Loop = LOOP_RESET;
-		Sleep = 0;
 		return 1;
 	}
 	return 0;
@@ -79,7 +78,6 @@ static int menu_restart(void)
 		video_driver->endFrame(video_data);
 		video_driver->flipScreen(video_data, 1);
 		Loop = LOOP_RESTART;
-		Sleep = 0;
 	}
 	return 1;
 }
@@ -94,7 +92,6 @@ static int menu_browser(void)
 	if (messagebox(MB_RETURNTOFILEBROWSER))
 	{
 	Loop = LOOP_BROWSER;
-	Sleep = 0;
 	return 1;
 	}
 	return 0;
@@ -110,7 +107,6 @@ static int menu_exit(void)
 	if (messagebox(MB_EXITEMULATION))
 	{
 		Loop = LOOP_EXIT;
-		Sleep = 0;
 		return 1;
 	}
 	return 0;

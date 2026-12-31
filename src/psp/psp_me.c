@@ -1,7 +1,11 @@
 /*
  * Ported to NJEMU CPS3 from the Marvel vs. Capcom 2 / Capcom vs. SNK 2 decompilations' PSP ports
- * (ports/port/psp/psp_me.c, GPL-3.0, as is NJEMU CPS3). Unchanged but for these notes and the job-thread switch's
- * name; NJEMU CPS3 resolves its renderer's strips on the ME (psp_me_resolve.c).
+ * (ports/port/psp/psp_me.c, GPL-3.0, as is NJEMU CPS3). Unchanged but for these notes, the job-thread switch's
+ * name, an ME without firmware code left in reset (fw_there()), an ME taken even if the firmware's code did not
+ * halt, that code resumed if its words say so (from_save()), a start after psp_me_hold(), only a new press of the
+ * switch counted, a sleep request kept until the PSP has slept or 3 s have passed, requests the callback misses
+ * (scePowerIsRequest()), and no sleep while the firmware's ME code does not answer (fw_lost); NJEMU CPS3 resolves
+ * its renderer's strips on the ME (psp_me_resolve.c).
  *
  * psp_me.c  The Media Engine, the PSP's second CPU, taken from the firmware for our jobs. The firmware's ME code is
  * first asked to save its memory and halt, as before the PSP sleeps; ours is started at the reset vector and given
@@ -51,12 +55,17 @@ static uint8_t me_stack[32768] __attribute__((aligned(64)));
 static uint32_t fw_saved[SAVED / 4];
 static uint32_t seq;
 static int ours, poll_ram = 1, asleep, given_back, refuse_sleep, refused;
-static volatile int sleep_asked, woke, suspending;
-static uint32_t given_at;   /* when the ME was given back for a sleep */
+static volatile int sleep_asked, suspending, sleeps;
+static volatile uint32_t asked_at;  /* when a sleep was last asked for, or the ME given back for it */
+static int request_seen;    /* the firmware's request that waits was followed: 1 + the sleeps before it, or 0 */
 static int given_kind;      /* what was given back: 1 the ME, 2 the thread in its place */
 static SceUID power_cb = -1;
 static PSP_ME_FW fw;
 static int halted;      /* the firmware's ME code saved and halted by us: give it back by resuming it */
+static int locked;      /* the power switch, by us */
+static int fw_lost;     /* the firmware's ME code was started again and has not answered yet: no sleep until it has */
+static int held;        /* since psp_me_hold(): the ME's memory has our words, the firmware's are in fw_saved, and
+                           the power switch is locked. The next start goes on from there */
 
 #define shared ((volatile ME_SHARED*)(uintptr_t)CPU_UNCACHED(&me_shared))
 
@@ -258,8 +267,10 @@ static int fw_halt(void) {
 static int me_take(void) {
     uint32_t i, n = (uint32_t)(me_stub_end - me_stub), s;
     hold_reset();
-    for (i = 0; i < SAVED; i += 4) {
-        fw_saved[i / 4] = REG(ME_RAM + i);
+    if (!held) {
+        for (i = 0; i < SAVED; i += 4) {
+            fw_saved[i / 4] = REG(ME_RAM + i);
+        }
     }
     s = interrupts_off();
     REG(BUS_CLOCKS) |= 1u;
@@ -287,7 +298,7 @@ static int me_reset(void) {
     return 0;
 }
 
-/* in kernel mode: the firmware's words put back and its halted ME code resumed from its saved memory, as the
+/* in kernel mode: the firmware's words put back and its ME code resumed from the memory it saved last, as the
    firmware does after waking; 0 once it says so, -1 if it doesn't */
 static int me_resume(void) {
     uint32_t i, n, s, at = 0x80000000u | (fw.save_at & 0x1FFFFFFFu);
@@ -328,13 +339,28 @@ static int me_resume(void) {
     return 0;
 }
 
+/* 1 if there was code at the ME's start before ours was put there. PPSSPP 2.0 runs the ME but has no firmware for
+   it: its memory is empty from the start on, and an ME let go there runs through it into main RAM */
+static int fw_there(void) {
+    uint32_t i;
+    for (i = ME_VECTOR - ME_RAM; i < FW_TABLE - ME_RAM; i += 4) {
+        if (fw_saved[i / 4] != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* in kernel mode: the firmware's words put back and its ME code started from them as sceMeBootStart's first start
-   does; 0 once it answers, -1 if it doesn't */
+   does; 0 once it answers, -1 if it doesn't, 1 if there was no such code: the ME is left in reset */
 static int me_give_back(void) {
     uint32_t i, n, s;
     hold_reset();
     for (i = 0; i < SAVED; i += 4) {
         REG(ME_RAM + i) = fw_saved[i / 4];
+    }
+    if (!fw_there()) {
+        return 1;
     }
     REG(FW_BOOT_A) = 0x01FF01FFu;
     REG(FW_BOOT_B) = 2u;
@@ -351,6 +377,13 @@ static int me_give_back(void) {
     }
     REG(FW_STATE) = 0;
     return 0;
+}
+
+/* 1 if the firmware's words start its ME code from its saved memory. They do from the first resume on, ours or the one
+   after a sleep, and then that code goes through me_resume()'s steps, also if it didn't halt this time */
+static int from_save(void) {
+    uint32_t at = (fw_saved[FW_IMAGE_HI / 4] << 16) | (fw_saved[FW_IMAGE_LO / 4] & 0xFFFFu);
+    return fw.can_halt && ((at ^ fw.save_at) & 0x1FFFFFFFu) == 0;
 }
 
 static int me_post_word(uint32_t s) {
@@ -448,18 +481,77 @@ void psp_me_fw_words(uint32_t out[24]) {
     memcpy(out, w, 24 * 4);
 }
 
+/* in libpsppower, but not in psppower.h: above 0 while the firmware has a sleep to do or does it, asked for with the
+   switch (once it was let go) or by the firmware itself (nobody plays, the battery is empty) */
+int scePowerIsRequest(void);
+
+/* The flags are states, but for "resume complete": the switch's is there for as long as it is held, also by who wakes
+   the PSP with it, and that asks for nothing. What was told while this thread could not run comes in one call: with
+   "resume complete", "suspending" is the next sleep. */
 static int on_power(int count, int flags, void* arg) {
+    static int was_held;
+    int pressed = (flags & PSP_POWER_CB_POWER_SWITCH) != 0 && !was_held;
     (void)count;
     (void)arg;
-    if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) {
-        suspending = 1;
+    was_held = (flags & PSP_POWER_CB_POWER_SWITCH) != 0;
+    if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
+        sleeps++;
+        suspending = 0;
+        sleep_asked = 0;    /* that sleep is over; from here on it is a new one that is asked for */
     }
-    if (flags & (PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE)) {
-        woke = flags & PSP_POWER_CB_RESUME_COMPLETE ? 1 : woke;     /* the switch's bit on waking asks for nothing */
-    } else if (flags & (PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) {
+    if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_RESUMING)) {
+        suspending = 1;     /* "resuming" is all that is told if the callback came while the PSP was waking up */
+    } else if (!pressed || (flags & PSP_POWER_CB_RESUME_COMPLETE)) {
+        return 0;
+    }
+    asked_at = sceKernelGetSystemTimeLow();
+    sleep_asked = 1;
+    return 0;
+}
+
+/* A sleep is asked for or under way. The callback doesn't tell of every request: not of the firmware's own, nor of the
+   switch's before the callback was there or right after waking. Nothing tells of one that comes to nothing, because a
+   part of the firmware refuses or something else locks the switch: that is so when the PSP doesn't go to sleep in 3 s.
+   (If that lock ends later, the firmware's sleep still waits for ours, until the game is left or the switch is used
+   again.) A sleep under way may take longer, and its request stays until the PSP has woken up. */
+static int sleep_due(void) {
+    int number = sleeps + 1, request = scePowerIsRequest() > 0 ? number : 0;
+    uint32_t asked;
+    if (request && request != request_seen) {
+        asked_at = sceKernelGetSystemTimeLow();
         sleep_asked = 1;
     }
+    request_seen = request;
+    asked = asked_at;
+    if (sleep_asked && sceKernelGetSystemTimeLow() - asked > 3000000u) {
+        sleep_asked = 0;
+        if (asked != asked_at) {
+            sleep_asked = 1;    /* the callback has just told of another */
+        }
+    }
+    return sleep_asked || (suspending && request);
+}
+
+/* The power switch locked, or 0: a sleep is due and comes first. The lock holds only a sleep that has not begun, and
+   the callback tells of one 10 ms or so after it has: the firmware is asked once more behind the lock. */
+static int keep_awake(void) {
+    if (!sleep_due()) {
+        scePowerLock(0);
+        if (!sleep_due()) {
+            locked = 1;
+            return 1;
+        }
+        scePowerUnlock(0);
+    }
     return 0;
+}
+
+static void let_sleep(void) {
+    if (fw_lost) {
+        return;     /* the firmware's sleep would wait for its ME code for ever */
+    }
+    locked = 0;
+    scePowerUnlock(0);
 }
 
 static int power_thread(SceSize n, void* p) {
@@ -521,18 +613,10 @@ const PSP_ME_FW* psp_me_fw(void) {
     return &fw;
 }
 
-int psp_me_start(void) {
+/* the ME taken, the power switch being locked: unlocked again if it cannot be */
+static int take(void) {
     uint32_t t0, fcsr;
-    if (ours) {
-        return 1;
-    }
-    if (power_cb < 0) {
-        SceUID th = sceKernelCreateThread("me power", power_thread, 0x10, 0x1000, THREAD_ATTR_USER, NULL);
-        if (th >= 0) {
-            sceKernelStartThread(th, 0, NULL);
-        }
-    }
-    scePowerLock(0);
+    asleep = 0;
     __asm__ volatile("cfc1 %0, $31" : "=r"(fcsr));
     memset(&me_shared, 0, sizeof me_shared);
     me_shared.fcsr = fcsr;
@@ -543,34 +627,52 @@ int psp_me_start(void) {
         fw_find();
     }
     sceKernelDcacheWritebackInvalidateAll();
-    halted = 0;
-    if (fw.can_halt) {
-        fw.halt = kernel(fw_halt);
-        if (fw.halt == -2) {
-            scePowerUnlock(0);  /* the firmware's ME code asked to halt and never said so: leave it be */
-            return 0;
+    if (!held) {
+        halted = 0;
+        if (fw.can_halt) {
+            fw.halt = kernel(fw_halt);
+            halted = fw.halt == 0;  /* if not, the ME is reset all the same, and that code started again later */
         }
-        halted = fw.halt == 0;
     }
     if (kernel(me_take) < 0) {
-        scePowerUnlock(0);
+        if (!held) {
+            let_sleep();
+        }
         return 0;
     }
     t0 = sceKernelGetSystemTimeLow();
     while (shared->alive != 1) {
         if (sceKernelGetSystemTimeLow() - t0 > 100000u) {
-            kernel(me_reset);
-            kernel(halted ? me_resume : me_give_back);
-            scePowerUnlock(0);
+            held = 0;
+            ours = 1;
+            psp_me_stop(1);     /* unlocks the switch only if the firmware's code answers */
             return 0;
         }
     }
+    held = 0;
     ours = 1;
     return 1;
 }
 
-/* media_engine.txt "thread": the jobs on a thread of the main CPU's below the game's, for PPSSPP, which doesn't
-   run the ME */
+int psp_me_start(void) {
+    if (ours) {
+        return 1;
+    }
+    if (power_cb < 0) {
+        SceUID th = sceKernelCreateThread("me power", power_thread, 0x10, 0x1000, THREAD_ATTR_USER, NULL);
+        if (th >= 0) {
+            sceKernelStartThread(th, 0, NULL);
+        }
+    }
+    request_seen = 0;
+    while (!locked && !keep_awake()) {      /* still locked: after psp_me_hold(), or the last give-back failed */
+        sceKernelDelayThread(100000);
+    }
+    return take();
+}
+
+/* media_engine.txt "thread": the jobs on a thread of the main CPU's below the game's, for a PPSSPP that doesn't
+   run the ME (2.0 does) */
 static SceUID worker_go = -1;
 static void (*worker_fn)(void*);
 static void* worker_arg;
@@ -595,6 +697,7 @@ int psp_me_start_thread(void) {
     if (ours) {
         return 1;
     }
+    asleep = 0;
     if (worker_go < 0) {
         __asm__ volatile("cfc1 %0, $31" : "=r"(worker_fcsr));
         worker_go = sceKernelCreateSema("me worker", 0, 0, 1, NULL);
@@ -669,50 +772,53 @@ int psp_me_stop(int firmware_back) {
     if (firmware_back) {
         uint32_t t0 = sceKernelGetSystemTimeLow();
         sceKernelDcacheWritebackInvalidateAll();
-        fw.resume = kernel(halted ? me_resume : me_give_back);
+        fw_lost = 1;
+        fw.resume = kernel(halted || from_save() ? me_resume : me_give_back);
         if (fw.resume < 0) {
             return -1;      /* the PSP kept from sleeping, which would wait on the firmware's ME for ever */
         }
-        int r = fw_answers();
-        if (r != 1) {
-            return r;
+        if (fw.resume == 0) {
+            int r = fw_answers();
+            if (r != 1) {
+                return r;
+            }
         }
+        fw_lost = 0;
         t = (int)(sceKernelGetSystemTimeLow() - t0);
     }
-    scePowerUnlock(0);
+    let_sleep();
     return t;
 }
 
 int psp_me_frame(void) {
-    if (ours && sleep_asked && refuse_sleep) {
-        sleep_asked = 0;    /* the power switch stays held off; the ME stays ours */
-        refused++;
-        return 1;
-    }
-    if (ours && sleep_asked) {
-        sleep_asked = 0;
-        woke = 0;
-        suspending = 0;
-        given_at = sceKernelGetSystemTimeLow();
+    if (ours && sleep_due()) {
+        if (refuse_sleep) {
+            sleep_asked = 0;    /* the power switch stays held off; the ME stays ours */
+            refused++;
+            return 1;
+        }
         given_kind = ours;
         psp_me_wait(200000);
         given_back = psp_me_stop(1);
+        asked_at = sceKernelGetSystemTimeLow();
         asleep = given_back >= 0;
         return 0;
     }
-    /* taken again after waking, or when no sleep followed the switch in 3 s */
-    if (asleep && (woke || (!suspending && sceKernelGetSystemTimeLow() - given_at > 3000000u))) {
-        asleep = 0;
-        woke = 0;
-        suspending = 0;
-        sleep_asked = 0;
-        return given_kind == 2 ? psp_me_start_thread() : psp_me_start();
+    if (asleep && given_kind == 2) {
+        return sleep_due() ? 0 : psp_me_start_thread();
+    }
+    if (asleep && keep_awake()) {
+        return take();
     }
     return ours;
 }
 
 int psp_me_ours(void) {
     return ours;
+}
+
+int psp_me_locked(void) {
+    return locked;
 }
 
 int psp_me_sleep_asked(void) {
@@ -722,6 +828,7 @@ int psp_me_sleep_asked(void) {
 /* the ME held in reset, whatever it is doing: our code off it when giving it back didn't end */
 void psp_me_hold(void) {
     ours = 0;
+    held = 1;
     kernel(me_reset);
 }
 

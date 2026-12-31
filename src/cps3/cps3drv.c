@@ -86,16 +86,47 @@ static uint16_t color_conv(int r, int g, int b)
 	ROM loading
 ******************************************************************************/
 
-static int load_roms(void)
+/* sleep_count when loading began */
+static int loading_since;
+
+/* Something could not be read or written. If the PSP has slept since loading
+   began, that is why: files that were open are gone then. Without an error the
+   game is loaded once more (cps3_main()), or the program ends if HOME was
+   used. */
+static int loading_interrupted(void)
+{
+	return sleep_count != loading_since || Loop < LOOP_RESET;
+}
+
+/* 0: not read, and shown on the screen if it is the file's fault */
+static int read_rom(const cps3_rom_t *r, uint8_t *buf)
 {
 	const char *parent = game->parent ? game->parent : game->name;
+	int opened;
+
+	/* HOME ends the program after 5 seconds, whatever it is doing */
+	if (Loop < LOOP_RESET)
+		return 0;
+	opened = file_open(game->name, parent, r->crc) == ROM_FILE_OPEN_OK;
+	if (opened && file_read(buf, r->size) == r->size && file_close())
+		return 1;
+	if (loading_interrupted())
+		file_close();
+	else if (opened)
+		error_crc(r->name);
+	else
+		error_file(r->name);
+	return 0;
+}
+
+static int load_roms(void)
+{
 	uint8_t *buf = NULL;
 	uint32_t buf_size = 0;
 	int i;
 
 	for (i = 0; i < game->rom_count; i++) {
 		const cps3_rom_t *r = &game->roms[i];
-		char fname[64];
 
 		/* paged graphics/sound flash is read from the cache image */
 		if (r->type == CPS3_ROM_GFX && cps3_flash_is_paged())
@@ -111,13 +142,10 @@ static int load_roms(void)
 		}
 
 		msg_printf("Loading \"%s\"\n", r->name);
-		if (file_open(game->name, parent, r->crc, fname) != ROM_FILE_OPEN_OK) {
+		if (!read_rom(r, buf)) {
 			free(buf);
-			error_file(r->name);
 			return 0;
 		}
-		file_read(buf, r->size);
-		file_close();
 		cps3_rom_place(i, buf, r->size);
 	}
 	free(buf);
@@ -145,10 +173,11 @@ static int load_roms(void)
 #define CPS3_KEEP_FREE_BYTES      (1280u << 10)
 #define CPS3_FLASH_CHUNK          (4u << 20)
 
-/* Read with POSIX I/O, not stdio: newlib's FILE buffer is 1 KB and fread()
-   refills it chunk by chunk, so every 64 KB page became dozens of small
-   Memory Stick reads. read() is one sceIoRead per page. */
+/* Read with POSIX I/O, not stdio: read() is one sceIoRead per 64 KB page,
+   straight to where the page belongs, and shows the firmware's errors. A FILE
+   has a buffer of its own that all of it would be copied from. */
 static int flash_fd = -1;
+static char flash_path[PATH_MAX];
 static int debug_enabled;
 static int cps3_using_drc;
 static uint64_t debug_flash_us;
@@ -156,8 +185,73 @@ static uint64_t debug_flash_us;
 /* A second handle on the cache file for the core's background reads
    (cache_storage_driver: the PSP kernel's asynchronous I/O). */
 static int flash_bg = -1;
-static uint32_t flash_bg_size;
+static uint32_t flash_bg_offset, flash_bg_size;
+static void *flash_bg_dst;
+static int flash_bg_failed;
 static uint64_t debug_bg_wait_us;
+
+/* Files that were open when the PSP went to sleep cannot be used after it
+   has woken up, and the Memory Stick is not back at once: the cache file is
+   opened again, for up to 5 seconds, until it can be read. */
+#define FLASH_OPEN_TRIES     20
+#define FLASH_OPEN_RETRY_US  250000
+
+static void debug_log(const char *fmt, ...);
+
+static int flash_read_page(uint32_t offset, void *dst, uint32_t size)
+{
+	if (flash_fd < 0 || lseek(flash_fd, (off_t)offset, SEEK_SET) != (off_t)offset)
+		return 0;
+	while (size) {
+		ssize_t n = read(flash_fd, dst, size);
+		if (n <= 0)
+			return 0;
+		dst = (uint8_t *)dst + n;
+		size -= (uint32_t)n;
+	}
+	return 1;
+}
+
+/* the file's name for a message, below the program's folder: the whole path
+   can be wider than the screen */
+static const char *flash_name(const char *path)
+{
+	return path + strlen(launchDir);
+}
+
+/* needed: 0 for a page that is only read ahead */
+static int flash_read_again(uint32_t offset, void *dst, uint32_t size, int needed)
+{
+	int tries;
+
+	for (tries = 1; ; tries++) {
+		if (flash_fd >= 0)
+			close(flash_fd);
+		flash_fd = open(flash_path, O_RDONLY);
+		if (flash_read_page(offset, dst, size))
+			break;
+		/* no waiting while the game is being left */
+		if (Loop < LOOP_RESET)
+			return 0;
+		if (tries == FLASH_OPEN_TRIES) {
+			/* the file is there, but not this page of it: the game may
+			   never need one that is only read ahead */
+			if (needed || flash_fd < 0)
+				fatalerror("CPS3: cannot read %s", flash_name(flash_path));
+			return 0;
+		}
+		usleep(FLASH_OPEN_RETRY_US);
+	}
+	/* (a background read that was still running fails now and is made up
+	   for in flash_read_finish()) */
+	if (flash_bg >= 0) {
+		cache_storage_driver->close(flash_bg);
+		flash_bg = cache_storage_driver->open(flash_path);
+	}
+	if (debug_enabled)
+		debug_log("cps3: graphics flash: cache file opened again, %d tries\n", tries);
+	return 1;
+}
 
 static int flash_read(void *ctx, uint32_t offset, void *dst, uint32_t size)
 {
@@ -165,18 +259,7 @@ static int flash_read(void *ctx, uint32_t offset, void *dst, uint32_t size)
 	int ok;
 
 	(void)ctx;
-	if (flash_fd < 0 || lseek(flash_fd, (off_t)offset, SEEK_SET) != (off_t)offset)
-		return 0;
-	ok = 1;
-	while (size) {
-		ssize_t n = read(flash_fd, dst, size);
-		if (n <= 0) {
-			ok = 0;
-			break;
-		}
-		dst = (uint8_t *)dst + n;
-		size -= (uint32_t)n;
-	}
+	ok = flash_read_page(offset, dst, size) || flash_read_again(offset, dst, size, 1);
 	if (debug_enabled)
 		debug_flash_us += ticker_driver->currentUs(ticker_data) - t0;
 	return ok;
@@ -185,9 +268,13 @@ static int flash_read(void *ctx, uint32_t offset, void *dst, uint32_t size)
 static int flash_read_start(void *ctx, uint32_t offset, void *dst, uint32_t size)
 {
 	(void)ctx;
-	if (flash_bg < 0 || !cache_storage_driver->readAtAsync(flash_bg, offset, dst, size))
+	if (flash_bg < 0)
 		return 0;
+	flash_bg_offset = offset;
+	flash_bg_dst = dst;
 	flash_bg_size = size;
+	/* if it cannot start, it fails in flash_read_finish() */
+	cache_storage_driver->readAtAsync(flash_bg, offset, dst, size);
 	return 1;
 }
 
@@ -205,7 +292,17 @@ static int flash_read_finish(void *ctx, int wait)
 		debug_bg_wait_us += ticker_driver->currentUs(ticker_data) - t0;
 	if (r == 0)
 		return 0;
-	return (r > 0 && bytes == (int64_t)flash_bg_size) ? 1 : -1;
+	if (r > 0 && bytes == (int64_t)flash_bg_size) {
+		flash_bg_failed = 0;
+		return 1;
+	}
+	/* The PSP has slept: the page is read here instead, or the core would
+	   do without background reads from now on. Twice in a row there is
+	   another reason, and it should. */
+	if (flash_bg_failed)
+		return -1;
+	flash_bg_failed = 1;
+	return flash_read_again(flash_bg_offset, flash_bg_dst, flash_bg_size, 0) ? 1 : -1;
 }
 
 static int gfx_lists_equal(const cps3_game_t *a, const cps3_game_t *b)
@@ -278,18 +375,23 @@ static uint32_t flash_cache_budget(uint32_t user_size)
 /* write the interleaved flash image, one 4 MB chunk at a time */
 static int build_flash_image(const char *path, uint32_t user_size)
 {
-	const char *parent = game->parent ? game->parent : game->name;
 	char tmp[PATH_MAX], dir[PATH_MAX];
-	uint8_t *chunk = malloc(CPS3_FLASH_CHUNK), *rom = NULL;
+	/* on a cache line, as everything large that goes to the Memory Stick or
+	   comes from it (malloc() on the PSP aligns only to 8 bytes) */
+	uint8_t *memory = malloc(CPS3_FLASH_CHUNK + 63);
+	uint8_t *chunk = (uint8_t *)(((uintptr_t)memory + 63) & ~(uintptr_t)63);
+	uint8_t *rom = NULL;
 	uint32_t rom_size = 0, c;
+	struct stat st;
 	FILE *f = NULL;
 	int ok = 0, i;
 
 	snprintf(dir, sizeof(dir), "%scache", launchDir);
 	mkdir(dir, 0777);
 	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-	if (!chunk || !(f = fopen(tmp, "wb"))) {
-		fatalerror("CPS3: cannot create %s", tmp);
+	if (!memory || !(f = fopen(tmp, "wb"))) {
+		if (!loading_interrupted())
+			fatalerror("CPS3: cannot create %s", flash_name(tmp));
 		goto out;
 	}
 
@@ -302,7 +404,6 @@ static int build_flash_image(const char *path, uint32_t user_size)
 			const cps3_rom_t *r = &game->roms[i];
 			cps3_rom_layout_t l;
 			uint32_t start, end, k;
-			char fname[64];
 
 			if (r->type != CPS3_ROM_GFX || !cps3_game_rom_layout(game, i, &l))
 				continue;
@@ -319,12 +420,8 @@ static int build_flash_image(const char *path, uint32_t user_size)
 					goto out;
 				}
 			}
-			if (file_open(game->name, parent, r->crc, fname) != ROM_FILE_OPEN_OK) {
-				error_file(r->name);
+			if (!read_rom(r, rom))
 				goto out;
-			}
-			file_read(rom, r->size);
-			file_close();
 			for (k = 0; k < r->size; k++) {
 				uint32_t d = l.offset + k * l.stride;
 				if (d >= c && d < c + len)
@@ -332,7 +429,8 @@ static int build_flash_image(const char *path, uint32_t user_size)
 			}
 		}
 		if (fwrite(chunk, 1, len, f) != len) {
-			fatalerror("CPS3: write error on %s", tmp);
+			if (!loading_interrupted())
+				fatalerror("CPS3: write error on %s", flash_name(tmp));
 			goto out;
 		}
 		msg_printf("  %u%%\r", (unsigned)(((uint64_t)(c + len) * 100) / user_size));
@@ -343,37 +441,51 @@ static int build_flash_image(const char *path, uint32_t user_size)
 out:
 	if (f)
 		fclose(f);
-	free(chunk);
+	free(memory);
 	free(rom);
+	/* after a sleep the Memory Stick is not back at once: this waits for it.
+	   An unfinished file would stay there, with up to 64 MB */
+	files_begin();
 	if (ok) {
-		remove(path);
-		ok = rename(tmp, path) == 0;
+		/* if the PSP slept just before it was closed, a part is missing */
+		ok = stat(tmp, &st) == 0 && (uint64_t)st.st_size == user_size;
+		if (ok) {
+			remove(path);
+			ok = rename(tmp, path) == 0;
+		}
+		/* without an error the game would be started, and this built,
+		   again and again */
+		if (!ok && !loading_interrupted())
+			fatalerror("CPS3: cannot create %s", flash_name(path));
 	}
 	if (!ok)
 		remove(tmp);
+	files_end();
 	return ok;
 }
 
 static int open_flash_image(uint32_t user_size)
 {
-	char path[PATH_MAX];
 	struct stat st;
 
-	flash_image_path(path, sizeof(path));
-	if (stat(path, &st) != 0 || (uint64_t)st.st_size != user_size) {
-		if (!build_flash_image(path, user_size))
+	flash_image_path(flash_path, sizeof(flash_path));
+	if (stat(flash_path, &st) != 0 || (uint64_t)st.st_size != user_size) {
+		/* (asleep just then: it is there, and need not be built again) */
+		if (loading_interrupted() || !build_flash_image(flash_path, user_size))
 			return 0;
 	}
-	flash_fd = open(path, O_RDONLY);
+	flash_fd = open(flash_path, O_RDONLY);
 	if (flash_fd < 0) {
-		fatalerror("CPS3: cannot open %s", path);
+		if (!loading_interrupted())
+			fatalerror("CPS3: cannot open %s", flash_name(flash_path));
 		return 0;
 	}
 	/* background reads are optional: without them every page is read when
 	   the emulation needs it */
 	if (cache_storage_driver && cache_storage_driver->open &&
 	    cache_storage_driver->readAtAsync && cache_storage_driver->finishAsync)
-		flash_bg = cache_storage_driver->open(path);
+		flash_bg = cache_storage_driver->open(flash_path);
+	flash_bg_failed = 0;
 	return 1;
 }
 
@@ -394,31 +506,65 @@ static void nvram_path(char *path, size_t size)
 	snprintf(path, size, "%snvram/%s.nv", launchDir, game->name);
 }
 
+/* There may be a file, but it could not be read: the game has started with an
+   empty EEPROM, and the file is not overwritten with that. */
+static int nvram_unread;
+
 static void nvram_load(void)
 {
 	char path[PATH_MAX];
+	struct stat st;
 	FILE *f;
 
 	nvram_path(path, sizeof(path));
+	nvram_unread = !files_begin();
 	f = fopen(path, "rb");
 	if (f) {
-		if (fread(cps3_eeprom_data(), 1, cps3_eeprom_size(), f) != cps3_eeprom_size())
+		nvram_unread = 0;
+		if (fread(cps3_eeprom_data(), 1, cps3_eeprom_size(), f) != cps3_eeprom_size()) {
 			memset(cps3_eeprom_data(), 0, cps3_eeprom_size());
+			nvram_unread = ferror(f) != 0;
+		}
 		fclose(f);
+	} else if (stat(path, &st) == 0) {
+		nvram_unread = 1;
 	}
+	files_end();
 }
 
-static void nvram_save(void)
+/* 0: the scores are not in the file */
+static int nvram_save(void)
 {
+	const ssize_t size = (ssize_t)cps3_eeprom_size();
 	char path[PATH_MAX];
-	FILE *f;
+	int fd, ok;
 
+	if (nvram_unread)
+		return 0;
 	nvram_path(path, sizeof(path));
-	f = fopen(path, "wb");
-	if (f) {
-		fwrite(cps3_eeprom_data(), 1, cps3_eeprom_size(), f);
-		fclose(f);
-	}
+	files_begin();
+	/* not emptied first: if it cannot be written, the older scores stay */
+	fd = open(path, O_WRONLY | O_CREAT, 0666);
+	ok = fd >= 0 && write(fd, cps3_eeprom_data(), (size_t)size) == size;
+	if (fd >= 0 && close(fd) < 0)
+		ok = 0;
+	files_end();
+	return ok;
+}
+
+/* The Memory Stick may be full or write-protected: then the player has to
+   know, unless another error has already been met */
+static void save_scores_and_settings(void)
+{
+	int scores = nvram_save(), settings = save_gamecfg(game_name);
+
+	if (fatal_error)
+		return;
+	if (!scores)
+		fatalerror("The scores%s were not saved: cannot %s nvram/%s.nv",
+			settings ? "" : " and settings", nvram_unread ? "read" : "write", game->name);
+	else if (!settings)
+		fatalerror("The settings were not saved: cannot write config/%s.ini", game->name);
 }
 
 
@@ -575,6 +721,8 @@ static void map_player(uint32_t pad, int player, uint32_t held)
    has been emulated, so the GPU draws it while the CPU runs the SH-2. */
 static int frame_pending;
 
+static void present_frame(void);
+
 static void finish_pending_frame(void)
 {
 	if (frame_pending) {
@@ -601,13 +749,22 @@ static void update_inputs(void)
 		p2 = poll_gamepad_index(1);
 
 	if ((p1 & PLATFORM_PAD_L) && (p1 & PLATFORM_PAD_R) && (p1 & PLATFORM_PAD_SELECT)) {
-		Loop = LOOP_BROWSER;
+		/* once they are released: Select opens the browser's help */
+		sound_mute(1);
+		pad_wait_clear();
+		if (Loop == LOOP_EXEC)
+			Loop = LOOP_BROWSER;
 		return;
 	}
 	if (pad_menu_combo_pressed(p1)) {
 		finish_pending_frame();
+		/* the scores first: what a nearly full Memory Stick still takes is
+		   for them */
+		nvram_save();
 		drc_list_store();
 		showmenu();
+		/* the PSP may have slept in the menu: see cps3_run() */
+		flash_bg_failed = 0;
 		p1 = poll_gamepad_index(0);
 	}
 
@@ -619,7 +776,15 @@ static void update_inputs(void)
 		ui_popup(TEXT(CONTROLLER_PLAYERx), option_controller + 1);
 	}
 	if (pressed & (1u << SNAPSHOT)) {
-		/* of the last frame drawn, as on the screen (display mode, FPS) */
+		/* of this frame, as on the screen (display mode, FPS), but without the
+		   message about the one before: a skipped frame, which would leave it
+		   there, is drawn after all */
+		ui_popup_reset();
+		if (!frame_pending || skip_this_frame()) {
+			keep_this_frame();
+			present_frame();
+			frame_pending = 1;
+		}
 		finish_pending_frame();
 		save_snapshot();
 		autoframeskip_reset();
@@ -767,6 +932,7 @@ static struct {
 	unsigned frame, total, emu, wait, render;
 	debug_cost_t cost;
 } debug_slow;
+static uint32_t debug_last_late;
 
 static debug_cost_t debug_cost(void)
 {
@@ -904,17 +1070,47 @@ static int media_engine_mode(void)
 	FILE *f;
 
 	snprintf(path, sizeof(path), "%smedia_engine.txt", launchDir);
+	files_begin();
 	f = fopen(path, "r");
-	if (!f)
-		return 1;
-	if (fscanf(f, "%15s", word) != 1)
-		word[0] = '\0';
-	fclose(f);
+	if (f) {
+		if (fscanf(f, "%15s", word) != 1)
+			word[0] = '\0';
+		fclose(f);
+	}
+	files_end();
 	if (!strcmp(word, "off") || !strcmp(word, "0"))
 		return 0;
 	if (!strcmp(word, "thread"))
 		return 2;
 	return 1;
+}
+
+/* between frames: given back when the PSP is about to sleep, taken again
+   once it has woken up */
+static void worker_frame(void)
+{
+	if (worker_on && platform_driver->workerFrame)
+		platform_driver->workerFrame(platform_data);
+}
+
+/* The power switch was used: wait until the PSP has slept and woken up. It
+   sleeps only once the second processor has been given back, so that is seen
+   to all the while: the switch may be used again right after waking. If the
+   PSP doesn't sleep at all, the game goes on. */
+#define SLEEP_WAIT_POLLS  (5 * 1000 * 1000 / EMULATOR_SLEEP_POLL_US)
+
+static void wait_for_sleep(void)
+{
+	unsigned int polls;
+
+	for (polls = 0; Sleep && Loop == LOOP_EXEC && polls < SLEEP_WAIT_POLLS; polls++) {
+		worker_frame();
+		usleep(EMULATOR_SLEEP_POLL_US);
+	}
+	if (Sleep) {
+		sound_thread_notify_power_event(0);
+		Sleep = 0;
+	}
 }
 
 static void start_worker(void)
@@ -925,6 +1121,11 @@ static void start_worker(void)
 	worker_on = 0;
 	worker_logged = NULL;
 	if (!mode || !platform_driver->startWorker)
+		return;
+	/* the PSP sleeps first, as it could not once the second processor is
+	   ours; HOME's quit may have been chosen while the game was loaded */
+	wait_for_sleep();
+	if (Loop != LOOP_EXEC)
 		return;
 	r = platform_driver->startWorker(platform_data, mode);
 	if (r && cps3_set_worker(r))
@@ -1251,6 +1452,7 @@ static void debug_init(void)
 	debug_dump_every = 0;
 	debug_frame = debug_rendered = debug_last_reads = 0;
 	memset(&debug_slow, 0, sizeof(debug_slow));
+	debug_last_late = frames_late;
 	debug_last_bg_reads = debug_last_bg_used = 0;
 	debug_bg_wait_us = 0;
 	debug_set_clock(NULL);
@@ -1423,6 +1625,11 @@ static void debug_frame_done(int rendered, uint64_t t0, uint64_t t1, uint64_t t2
 				debug_slow.cost.dma, debug_slow.cost.flash, debug_slow.cost.drc);
 			memset(&debug_slow, 0, sizeof(debug_slow));
 		}
+		if (frames_late != debug_last_late) {
+			debug_log("cps3:   shown late, after the refresh they were due for: %u frames\n",
+				(unsigned)(frames_late - debug_last_late));
+			debug_last_late = frames_late;
+		}
 		debug_log("cps3:   draw (strips of %d lines, resolve %c%s) = clear %u + tilemaps %u + "
 			"sprites %u + resolve %u + text %u ms%s%s\n", debug_strip_rows,
 			debug_resolve_variant >= 0 && debug_resolve_variant < 3 ? "AMS"[debug_resolve_variant] : '?',
@@ -1542,10 +1749,12 @@ static void drc_list_load(void)
 		drc_list = malloc(CPS3_DRC_LIST_MAX * sizeof(*drc_list));
 	if (!drc_list)
 		return;
+	files_begin();
 	drc_list_path(path, sizeof(path), "");
 	drc_list_loaded = cps3_drc_list_load(path, game->name, drc_list, CPS3_DRC_LIST_MAX);
 	drc_list_path(path, sizeof(path), ".seed");
 	seeded = cps3_drc_list_seed(path, game->name, drc_list, CPS3_DRC_LIST_MAX, drc_list_loaded);
+	files_end();
 	if (seeded) {
 		if (debug_enabled && drc_list_loaded)
 			debug_log("cps3: recompiler: boot addresses differ, ignoring %u blocks in cache/%s.drc\n",
@@ -1648,8 +1857,8 @@ static void drc_ahead(void)
 }
 
 /* cache/<set>.drc written if the session translated blocks it does not
-   list yet: when the menu opens (a HOME exit saves nothing) and when the
-   game is left */
+   list yet: when the menu opens and when the game is left, also with
+   HOME */
 static void drc_list_store(void)
 {
 	char path[PATH_MAX];
@@ -1662,11 +1871,13 @@ static void drc_list_store(void)
 	if (count <= drc_list_saved)
 		return;
 	drc_list_path(path, sizeof(path), "");
+	files_begin();
 	ok = cps3_drc_list_save(path, game->name);
 	if (ok)
 		drc_list_saved = count;
 	else
 		remove(path);
+	files_end();
 	if (debug_enabled)
 		debug_log("cps3: recompiler: %u blocks listed for the next session in cache/%s.drc%s\n",
 			(unsigned)count, game->name, ok ? "" : " (could not write it)");
@@ -1687,12 +1898,14 @@ static void flash_plan_load(void)
 	char path[PATH_MAX];
 	uint32_t n;
 
+	files_begin();
 	snprintf(path, sizeof(path), "%scache/%s.pages", launchDir, game->name);
 	n = cps3_flash_plan_load(path);
 	if (!n) {
 		snprintf(path, sizeof(path), "%scache/%s.seed.pages", launchDir, game->name);
 		n = cps3_flash_plan_load(path);
 	}
+	files_end();
 	if (debug_enabled)
 		debug_log("cps3: graphics flash: %u startup page hints%s%s\n",
 			(unsigned)n, n ? " in " : "", n ? path : "");
@@ -1718,13 +1931,24 @@ static int cps3_drv_init(void)
 	void *reserve = NULL;
 	int ok;
 
+	msg_screen_clear();	/* a start that failed leaves its lines */
+	loading_since = sleep_count;
 	game = cps3_find_game(game_name);
 	if (!game) {
 		fatalerror("%s: not a supported CPS3 game", game_name);
 		return 0;
 	}
 	strcpy(parent_name, game->parent ? game->parent : "");
-	load_gamecfg(game_name);
+	/* not without the Memory Stick: the game would begin with the default
+	   settings, and keep them */
+	ok = files_begin();
+	if (ok)
+		load_gamecfg(game_name);
+	files_end();
+	if (!ok) {
+		fatalerror("CPS3: cannot read the Memory Stick");
+		return 0;
+	}
 
 	memset(&cfg, 0, sizeof(cfg));
 #if defined(NJEMU_CPS3_INTERPRETER)
@@ -1751,7 +1975,7 @@ static int cps3_drv_init(void)
 	cps3_using_drc = cfg.use_drc;
 	free(reserve);
 	if (!ok) {
-		error_memory("CPS3 memory");
+		error_memory("CPS3");
 		return 0;
 	}
 	cps3_set_color_converter(color_conv);
@@ -1764,6 +1988,10 @@ static int cps3_drv_init(void)
 		return 0;
 	}
 	nvram_load();
+	/* (the Memory Stick was not back in time: the scores are not lost for
+	   this game if it is loaded again) */
+	if (nvram_unread && loading_interrupted())
+		return 0;
 	cps3_reset();
 	start_worker();
 	debug_init();
@@ -1794,18 +2022,21 @@ static int cps3_drv_init(void)
 		debug_log("cps3: memory: largest free block %u KB after loading\n",
 			(unsigned)debug_largest_free_kb());
 	msg_printf("Done.\n");
-	msg_screen_clear();
 	video_driver->clearScreen(video_data);
 	return 1;
 }
 
 static void cps3_drv_exit(int loaded)
 {
-	if (worker_on)
-		stop_worker();
+	/* a sleep comes before all of the saves or after them, not in the middle
+	   of a file */
+	files_begin();
 	/* game is selected before its ROMs and saved state are loaded. */
-	if (loaded)
+	if (loaded) {
+		/* first: they matter most if there is hardly any room */
+		save_scores_and_settings();
 		drc_list_store();
+	}
 	drc_list_free();
 	if (loaded && flash_bg >= 0)
 		flash_plan_save();
@@ -1815,10 +2046,11 @@ static void cps3_drv_exit(int loaded)
 	debug_enabled = 0;
 	debug_set_clock(NULL);
 	video_driver->clearScreen(video_data);
-	if (loaded) {
-		nvram_save();
-		save_gamecfg(game_name);
-	}
+	files_end();
+	/* only now: the power switch is locked for as long as the second
+	   processor is ours */
+	if (worker_on)
+		stop_worker();
 	cps3_exit();
 	close_flash_image();
 	free(frame_buffer);
@@ -1839,9 +2071,10 @@ static void cps3_run(void)
 
 		while (Loop == LOOP_EXEC) {
 			if (Sleep) {
-				do {
-					usleep(EMULATOR_SLEEP_POLL_US);
-				} while (Sleep);
+				finish_pending_frame();
+				wait_for_sleep();
+				/* the first background read after a sleep may fail */
+				flash_bg_failed = 0;
 				autoframeskip_reset();
 			}
 
@@ -1886,8 +2119,7 @@ static void cps3_run(void)
 					present_frame();
 			}
 			frame_pending = 1;
-			if (worker_on && platform_driver->workerFrame)
-				platform_driver->workerFrame(platform_data);
+			worker_frame();
 		}
 
 		/* a frame still pending here is dropped: the loop is being left */
@@ -1902,7 +2134,7 @@ void cps3_main(void)
 	Loop = LOOP_RESET;
 
 	while (Loop >= LOOP_RESTART) {
-		int loaded;
+		int loaded, chosen;
 
 		Loop = LOOP_EXEC;
 		fatal_error = 0;
@@ -1918,7 +2150,12 @@ void cps3_main(void)
 				sound_exit();
 			}
 		}
+		chosen = Loop;
 		cps3_drv_exit(loaded);
 		show_fatal_error();
+		/* a message that something could not be saved does not change what
+		   the player chose, only HOME does */
+		if (Loop != LOOP_EXIT)
+			Loop = chosen;
 	}
 }

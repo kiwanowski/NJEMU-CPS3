@@ -593,19 +593,19 @@ static void emith_move_imm64(int r, int wx, int64_t imm)
 #define emith_move_r_imm(r, imm) \
 	emith_move_imm64(r, 0, (s32)(imm))
 
-#define emith_move_r_imm_s8_patchable(r, imm) do { \
-	if ((s8)(imm) < 0) \
-		EMIT(A64_MOVN_IMM(r, ~(s8)(imm), 0)); \
+#define emith_move_r_imm_s16_patchable(r, imm) do { \
+	if ((s16)(imm) < 0) \
+		EMIT(A64_MOVN_IMM(r, ~(s16)(imm), 0)); \
 	else \
-		EMIT(A64_MOVZ_IMM(r, (s8)(imm), 0)); \
+		EMIT(A64_MOVZ_IMM(r, (s16)(imm), 0)); \
 } while (0)
-#define emith_move_r_imm_s8_patch(ptr, imm) do { \
+#define emith_move_r_imm_s16_patch(ptr, imm) do { \
 	u32 *ptr_ = (u32 *)ptr; \
 	int r_ = *ptr_ & 0x1f; \
-	if ((s8)(imm) < 0) \
-		EMIT_PTR(ptr_, A64_MOVN_IMM(r_, ~(s8)(imm), 0)); \
+	if ((s16)(imm) < 0) \
+		EMIT_PTR(ptr_, A64_MOVN_IMM(r_, ~(s16)(imm), 0)); \
 	else \
-		EMIT_PTR(ptr_, A64_MOVZ_IMM(r_, (s8)(imm), 0)); \
+		EMIT_PTR(ptr_, A64_MOVZ_IMM(r_, (s16)(imm), 0)); \
 } while (0)
 
 // arithmetic, immediate
@@ -1135,8 +1135,11 @@ static void emith_ldst_offs(int sz, int rd, int rn, int o9, int ld, int mode)
 #define emith_pool_commit(j)	/**/
 #define emith_insn_ptr()	((u8 *)tcache_ptr)
 #define	emith_flush()		/**/
+// NJEMU: always, not only with "force". Until then the CPU may go to a patched
+// jump's old target. That is the same SH2 code, but maybe in another block, so
+// interrupts came at other places from run to run
 #define host_instructions_updated(base, end, force) \
-	do { if (force) __builtin___clear_cache(base, end); } while (0)
+	__builtin___clear_cache(base, end)
 #define	emith_update_cache()	/**/
 #define emith_rw_offs_max()	0x1ff
 #define emith_uext_ptr(r)	/**/

@@ -181,8 +181,8 @@ int  cps3_sh2soc_irq_callback(SH2 *sh2, int level);
 int  cps3_video_init(void);
 void cps3_video_exit(void);
 void cps3_palette_rebuild(void);
-/* per 64-byte SS (text) tile: 0 unknown, 1 blank, 2 has pixels; any write
-   to the tile's SS RAM resets it to unknown */
+/* what the renderer knows of each 64 bytes of SS (text) RAM, a tile from
+   0x200 on (SS_* in cps3_video.c): any write there resets it to 0 */
 extern uint8_t cps3_ss_tile_state[0x10000 / 64];
 /* character RAM [start, start + len) (mod 8 MB) has changed */
 void cps3_cram_invalidate(uint32_t start, uint32_t len);

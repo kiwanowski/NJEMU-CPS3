@@ -181,16 +181,18 @@ uint32_t cps3_program_held(void);
    current 0x20000 entry palette converted by cps3_set_color_converter(). */
 typedef uint16_t (*cps3_color_converter_t)(int r, int g, int b);
 void cps3_set_color_converter(cps3_color_converter_t conv);
-/* height of the renderer's strips: 2, 4 or 8 lines (others are ignored);
-   returns the height in use. Between frames only; the picture is the same
-   for every height. CPS3_STRIP_ROWS sets it at start-up. */
+/* height of the strips the renderer draws as palette indexes, 2, 4 or 8
+   lines (others are ignored): what blends or is zoomed, the rest goes
+   8 lines at a time straight into the frame. Returns the height in use.
+   Between frames only; the picture is the same for every height.
+   CPS3_STRIP_ROWS sets it at start-up. */
 int cps3_set_strip_rows(int rows);
 /* who draws and resolves the strips: 0 (A) the main CPU; with a second
    processor set (cps3_set_worker()), 1 (M) the main CPU draws and
-   the second processor resolves, 2 (S) each draws and resolves strips of
-   its own, the main CPU from the top and the second processor from the
-   bottom. Returns the variant in use. Between frames only; the picture is
-   the same. CPS3_RESOLVE sets it at start-up. */
+   the second processor resolves, 2 (S) each draws bands of 8 lines of its
+   own, the main CPU from the top and the second processor from the bottom.
+   Returns the variant in use. Between frames only; the picture is the
+   same. CPS3_RESOLVE sets it at start-up. */
 int cps3_set_resolve_variant(int variant);
 
 /* A second processor that resolves the renderer's strips while the main
@@ -217,7 +219,7 @@ typedef struct cps3_resolve_frame {
 void cps3_resolve_strip(const cps3_resolve_frame_t *f, int k);
 
 /* The second processor (the PSP's Media Engine) and the work it takes
-   from the renderer: resolving strips (M) or drawing them (S). */
+   from the renderer: resolving strips (M) or drawing bands of them (S). */
 struct cps3_split_view;
 typedef struct cps3_worker {
 	void *ctx;
@@ -231,14 +233,14 @@ typedef struct cps3_worker {
 	   did on the main CPU, should the processor have stopped) */
 	int (*end)(void *ctx);
 
-	/* S: the strips a processor draws are decided strip by strip through
-	   three counters, each written by one side only (cps3_video.c,
+	/* S: the bands a processor draws are decided one by one through three
+	   counters, each written by one side only (cps3_video.c,
 	   split_claim()); both sides reach them uncached. NULL hooks: no S. */
-	/* the counters set (top 0, bottom and committed `strips`) and
+	/* the counters set (top 0, bottom and committed `bands`) and
 	   cps3_split_work() posted to the second processor with its view of
 	   them, everything the main CPU wrote now in memory; the main CPU's
 	   view in *main. False: the main CPU draws this frame alone. */
-	int (*split_begin)(void *ctx, int strips, struct cps3_split_view *main);
+	int (*split_begin)(void *ctx, int bands, struct cps3_split_view *main);
 	/* called while the main CPU waits on the second processor (first: the
 	   wait starts); false once it has waited too long: the processor is
 	   then stopped, and the main CPU draws what is left */
@@ -266,14 +268,14 @@ typedef struct cps3_worker {
 #define CPS3_JOB_WORDS 8
 
 typedef struct cps3_split_view {
-	volatile uint32_t *top;        /* the main CPU's: it has strips 0..top-1 */
-	volatile uint32_t *bottom;     /* the second processor's: strips it asks for, bottom..strips-1 */
-	volatile uint32_t *committed;  /* the second processor's: strips it draws, committed..strips-1 */
+	volatile uint32_t *top;        /* the main CPU's: it has bands 0..top-1 */
+	volatile uint32_t *bottom;     /* the second processor's: bands it asks for, bottom..bands-1 */
+	volatile uint32_t *committed;  /* the second processor's: bands it draws, committed..bands-1 */
 } cps3_split_view_t;
 
-/* S, on the second processor: draws and resolves strips from the bottom up
-   until they meet the main CPU's. Reads the frame's state as the main CPU
-   left it in memory and writes only its strips' lines of the frame (left in
+/* S, on the second processor: draws bands from the bottom up until they
+   meet the main CPU's. Reads the frame's state as the main CPU left it
+   in memory and writes only its bands' lines of the frame (left in
    memory), the row classes of character RAM, and its own state. */
 void cps3_split_work(const cps3_split_view_t *v);
 
@@ -314,7 +316,8 @@ extern cps3_profile_t cps3_profile;
 extern uint64_t (*cps3_profile_clock)(void);
 void cps3_set_profile_clock(uint64_t (*now_us)(void));
 
-/* Sound: mix 'samples' stereo frames at 'rate' Hz, interleaved L/R */
+/* Sound: mix 'samples' stereo frames at 'rate' Hz, interleaved L/R, into a
+   buffer aligned to 4 bytes */
 void cps3_sound_render(int16_t *buffer, int samples, int rate);
 
 /* Debug / statistics */

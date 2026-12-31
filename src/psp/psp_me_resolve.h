@@ -13,7 +13,8 @@
 
 /* want 1: the Media Engine, 2: a worker thread; NULL when it cannot be had */
 const cps3_worker_t *psp_me_resolve_start(int want);
-/* once a frame: the ME given back for a sleep and taken again after it */
+/* at a frame's end, and often while no frames are made: the ME given back for
+   a sleep and taken again after it (psp_me_frame()) */
 void psp_me_resolve_frame(void);
 /* gives the ME back to the firmware */
 void psp_me_resolve_stop(void);
